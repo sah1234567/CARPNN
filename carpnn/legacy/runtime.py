@@ -1,0 +1,143 @@
+"""Runtime path and subprocess resolution mirroring upstream workflow_configs.sh and local_env.sh."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Callable, Mapping, Sequence
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    args: tuple[str, ...]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+CommandRunner = Callable[[Sequence[str], Path | None, Mapping[str, str] | None], CommandResult]
+
+
+def default_command_runner(
+    cmd: Sequence[str],
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> CommandResult:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    completed = subprocess.run(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        env=merged_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return CommandResult(
+        args=tuple(str(x) for x in cmd),
+        returncode=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )
+
+
+@dataclass
+class LegacyRuntimeConfig:
+    """Resolved executables and script locations for Phase 1 equivalent execution."""
+
+    carpnn_dir: Path = field(default_factory=lambda: REPO_ROOT)
+    carpnn_python: str = field(default_factory=lambda: sys.executable)
+    ligandmpnn_dir: Path | None = None
+    ligandmpnn_python: str | None = None
+    solublempnn_checkpoint: Path | None = None
+    boltz_path: str = "boltz"
+    boltz_cache: Path | None = None
+    bindcraft_dir: Path | None = None
+    bindcraft_python: str | None = None
+    rfdaa_af2_python: str | None = None
+    rfdaa_af2_py: Path | None = None
+    colabfold_sif_path: str = "/data1/lareauc/shared_resources/colabfold_sif/colabfold_1.5.5-cuda12.2.2.sif"
+    colabfold_db_folder: str = "/data1/lareauc/shared_resources/colabfold_db"
+    gpu_id: str | None = None
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        carpnn_dir: Path | str | None = None,
+    ) -> LegacyRuntimeConfig:
+        source = os.environ if env is None else env
+        root = Path(carpnn_dir or source.get("CARPNN_DIR") or REPO_ROOT).resolve()
+        install_root = root.parent
+
+        def _path_or_default(env_key: str, fallback: Path) -> Path:
+            val = source.get(env_key)
+            return Path(val) if val else fallback
+
+        ligandmpnn_dir = _path_or_default("LIGANDMPNN_DIR", install_root / "LigandMPNN")
+        solublempnn_dir = _path_or_default("SOLUBLEMPNN_DIR", install_root / "SolubleMPNN")
+        boltz_dir = _path_or_default("BOLTZ_DIR", install_root / "Boltz-2")
+        bindcraft_dir = _path_or_default("BINDCRAFT_DIR", install_root / "BindCraft")
+
+        default_carpnn_py = root / ".venv" / "bin" / "python"
+        carpnn_python = source.get("CARPNN_PYTHON") or (
+            str(default_carpnn_py) if default_carpnn_py.exists() else sys.executable
+        )
+        ligandmpnn_python = source.get("LIGANDMPNN_PYTHON") or str(ligandmpnn_dir / ".venv" / "bin" / "python")
+        checkpoint = _path_or_default("CHECKPOINT_PATH", solublempnn_dir / "solublempnn_v_48_020.pt")
+        boltz_path = source.get("BOLTZ_PATH") or str(boltz_dir / ".venv" / "bin" / "boltz")
+        boltz_cache = _path_or_default("BOLTZ_CACHE", boltz_dir / ".boltz-cache")
+        bindcraft_python = source.get("BINDCRAFT_PYTHON") or str(bindcraft_dir / ".venv" / "bin" / "python")
+        rfdaa_af2_python = source.get("RFDAA_AF2_PYTHON")
+        rfdaa_af2_py = _path_or_default(
+            "RFDAA_AF2_PY",
+            root / "public" / "heme_binder_diffusion" / "scripts" / "af2" / "af2.py",
+        )
+
+        return cls(
+            carpnn_dir=root,
+            carpnn_python=carpnn_python,
+            ligandmpnn_dir=ligandmpnn_dir,
+            ligandmpnn_python=ligandmpnn_python,
+            solublempnn_checkpoint=checkpoint,
+            boltz_path=boltz_path,
+            boltz_cache=boltz_cache,
+            bindcraft_dir=bindcraft_dir,
+            bindcraft_python=bindcraft_python,
+            rfdaa_af2_python=rfdaa_af2_python,
+            rfdaa_af2_py=rfdaa_af2_py,
+            colabfold_sif_path=source.get(
+                "SIF_PATH",
+                "/data1/lareauc/shared_resources/colabfold_sif/colabfold_1.5.5-cuda12.2.2.sif",
+            ),
+            colabfold_db_folder=source.get(
+                "DB_FOLDER",
+                "/data1/lareauc/shared_resources/colabfold_db",
+            ),
+            gpu_id=source.get("CARPNN_GPU_ID"),
+        )
+
+    def script_path(self, *parts: str) -> Path:
+        return self.carpnn_dir.joinpath(*parts)
+
+    def child_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        env: dict[str, str] = {
+            "CARPNN_DIR": str(self.carpnn_dir),
+            "CARPNN_PYTHON": str(self.carpnn_python),
+        }
+        if self.bindcraft_dir is not None:
+            env["BINDCRAFT_DIR"] = str(self.bindcraft_dir)
+        if self.boltz_cache is not None:
+            env["BOLTZ_CACHE"] = str(self.boltz_cache)
+        if self.gpu_id is not None:
+            env["CUDA_VISIBLE_DEVICES"] = str(self.gpu_id)
+        if extra:
+            env.update(extra)
+        return env
