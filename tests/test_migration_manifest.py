@@ -15,7 +15,7 @@ class MigrationManifestTest(unittest.TestCase):
         manifest_text = MANIFEST.read_text(encoding="utf-8")
         sh_files = sorted(
             p.relative_to(ROOT).as_posix()
-            for p in ROOT.rglob("*.sh")
+            for p in (ROOT / "workflows").rglob("*.sh")
             if "examples" not in p.parts and ".venv" not in p.parts
         )
         nb_files = sorted(

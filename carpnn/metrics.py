@@ -225,7 +225,7 @@ def boltz_to_wide_metrics_df(
         block.insert(0, f"Average_{base}", avg_series)
         blocks.append(block)
 
-    result = pd.concat(blocks, axis=1).reset_index()
+    result = pd.concat(blocks, axis=1).copy().reset_index()
     return result
 
 
