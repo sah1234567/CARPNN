@@ -439,7 +439,11 @@ def score_interface(pdb_file, binder_chain="B"):
     # --- ELEGANT MULTI-CHAIN LOGIC END ---
 
     iam = InterfaceAnalyzerMover()
-    iam.set_interface(interface_string)
+    docking_partners = getattr(pr.rosetta.core.pose, "DockingPartners", None)
+    if docking_partners is not None:
+        iam.set_interface(docking_partners.docking_partners_from_string(interface_string))
+    else:
+        iam.set_interface(interface_string)
     
     scorefxn = pr.get_fa_scorefxn()
     iam.set_scorefunction(scorefxn)
@@ -740,8 +744,10 @@ def interface_score_dataframe(pdbdir,binder_chain="A",relaxed_pdbdir=None,no_rel
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
-    DALPHABALL_PATH="/data1/lareauc/users/chuh/softwares/BindCraft/functions/DAlphaBall.gcc"
-    DSSP_PATH="/data1/lareauc/users/chuh/softwares/BindCraft/functions/dssp"
+    local_bindcraft = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "BindCraft")
+    bindcraft_functions = os.path.join(os.environ.get("BINDCRAFT_DIR", local_bindcraft), "functions")
+    default_dalphaball = os.environ.get("DALPHABALL_PATH", os.path.join(bindcraft_functions, "DAlphaBall.gcc"))
+    default_dssp = os.environ.get("DSSP_PATH", os.path.join(bindcraft_functions, "dssp"))
 
     # I/O Arguments
     parser.add_argument("-pdbdir", type=str,required=True,help='The directory containing the pdbs to be scored')
@@ -752,9 +758,13 @@ if __name__ == "__main__":
     parser.add_argument("-is_colabfold", action="store_true",default=False,help='If specified, assume ColabFold naming convention between unrelaxed vs. relaxed pdb. (aka we will search for _unrelaxed_ and _relaxed_ pair)')
     parser.add_argument("-out", type=str, default="./binding_interface.tsv", help="Path to the output score file")
     parser.add_argument("-seed", type=int, default=42, help="Seed to use for Pyrosetta")
+    parser.add_argument("-dalphaball", type=str, default=default_dalphaball, help="Path to DAlphaBall.gcc")
+    parser.add_argument("-dssp", type=str, default=default_dssp, help="Path to dssp binary")
     
     # Add a special argument that specifically alows for mapping between relaxed and unrelaxed pdbs based on ColabFold outputs
     args = parser.parse_args()
+    DALPHABALL_PATH = args.dalphaball
+    DSSP_PATH = args.dssp
 
     ## Initialize pyrosetta
     #"-run:constant_seed 1 -jran 10"
