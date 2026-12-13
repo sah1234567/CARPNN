@@ -1,0 +1,31 @@
+# Keep machine-specific files out of version control.
+/.local/
+/config/*
+!/config/README.md
+!/config/local.example.json
+*.local.json
+local_env.sh
+.env
+.env.*
+!.env.example
+secrets/
+credentials.json
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Private working directories and logs. Checked-in examples stay tracked.
+/outputs/
+/artifacts/
+/runs/
+/logs/
+*.log
+*.log.*
+
+# Local Python and notebook state
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
