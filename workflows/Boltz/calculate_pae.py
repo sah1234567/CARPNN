@@ -25,7 +25,7 @@ def get_chain_absolute_indices(pdb_path, chain_id):
             target_indices.append(i)
     return target_indices[0], target_indices[-1]
 
-def extract_boltz_pae(pdb_path, pae_path):
+def extract_boltz_pae(pdb_path, pae_path, binder_chain="A", target_chain="B"):
     # Load the PAE matrix from Boltz output
     pae_file = np.load(pae_path)["pae"]
     # 1. Identify all unique chains in the PDB file
@@ -49,6 +49,7 @@ def extract_boltz_pae(pdb_path, pae_path):
         pae_res[f"pae_chain_{chain_id}"] = np.mean(intra_slice)
     # 3. Calculate Inter-chain PAE: pae_interaction_<chain1>_<chain2>
     # combinations(chains, 2) ensures we calculate each pair only once (e.g., A-B)
+    inter_keys = []
     for c1, c2 in combinations(chains, 2):
         s1, e1 = chain_idx_map[c1]
         s2, e2 = chain_idx_map[c2]        
@@ -58,10 +59,24 @@ def extract_boltz_pae(pdb_path, pae_path):
         pae_inter2 = np.mean(pae_file[s2:e2+1, s1:e1+1])
         # Calculate the symmetric mean interaction
         pae_interaction = (pae_inter1 + pae_inter2) / 2
-        pae_res[f"pae_interaction_{c1}_{c2}"] = pae_interaction
+        key = f"pae_interaction_{c1}_{c2}"
+        pae_res[key] = pae_interaction
+        inter_keys.append(key)
 
-    # For backwards compatibility, make pae_interaction the value between chain A and B
-    pae_res[f"pae_interaction"] = pae_res[f"pae_interaction_A_B"]
+    # Select canonical pae_interaction safely for arbitrary chain pairs and monomers
+    preferred = [
+        f"pae_interaction_{binder_chain}_{target_chain}",
+        f"pae_interaction_{target_chain}_{binder_chain}",
+        "pae_interaction_A_B",
+    ]
+    for key in preferred:
+        if key in pae_res:
+            pae_res["pae_interaction"] = pae_res[key]
+            break
+    else:
+        if inter_keys:
+            pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
+
     pae_res_serialized = {
         k: round(float(v), 4) for k, v in pae_res.items()
     }
@@ -70,6 +85,8 @@ def extract_boltz_pae(pdb_path, pae_path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-dir", help="Input directory")
+    parser.add_argument("--binder_chain", default="A", help="Binder chain ID (default: A)")
+    parser.add_argument("--target_chain", default="B", help="Target chain ID (default: B)")
     args = parser.parse_args()
 
     results = {}
@@ -81,7 +98,12 @@ def main():
             print(f"Skipping {base}: missing {pae_path}")
             continue
         try:
-            results = extract_boltz_pae(pdb_path, pae_path)
+            results = extract_boltz_pae(
+                pdb_path,
+                pae_path,
+                binder_chain=args.binder_chain,
+                target_chain=args.target_chain,
+            )
             #print(results)
             with open(pae_out_path, "w") as f:
                 json.dump(results, f, indent=2)

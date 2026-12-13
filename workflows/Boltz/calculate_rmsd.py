@@ -197,8 +197,10 @@ def compute_rmsd_between_pdbs(binder_complex_pdb, binder_backbone_pdb, binder_mo
                                compute_monomer_rmsd=True,
                                compute_target_rmsd=True,
                                compute_hotspot_rmsd=True,
+                               compute_parental_binder_rmsd=False,
                                binder_chain="A",
-                               target_chain="B"):
+                               target_chain="B",
+                               monomer_chain="A"):
     res_dict = {}
 
     if compute_monomer_rmsd:
@@ -206,11 +208,9 @@ def compute_rmsd_between_pdbs(binder_complex_pdb, binder_backbone_pdb, binder_mo
             reference_pdb=binder_complex_pdb,
             align_pdb=binder_monomer_pdb,
             reference_align_chain_id=binder_chain,
-            align_align_chain_id=binder_chain,
+            align_align_chain_id=monomer_chain,
             reference_rmsd_chain_id=binder_chain,
-            align_rmsd_chain_id=binder_chain,
-            #seq_align_first=False,
-            #seq_align_second=False,
+            align_rmsd_chain_id=monomer_chain,
             seq_align_first=True,
             seq_align_second=True
         )
@@ -241,6 +241,19 @@ def compute_rmsd_between_pdbs(binder_complex_pdb, binder_backbone_pdb, binder_mo
             seq_align_second=False
         )
         res_dict["binder_complex_backbone_target_aligned_rmsd"] = binder_complex_backbone_target_aligned_rmsd
+
+    if compute_parental_binder_rmsd:
+        parental_binder_backbone_rmsd = aligned_chain_rmsd_over_other_chain(
+            reference_pdb=binder_backbone_pdb,
+            align_pdb=binder_complex_pdb,
+            reference_align_chain_id=binder_chain,
+            align_align_chain_id=binder_chain,
+            reference_rmsd_chain_id=binder_chain,
+            align_rmsd_chain_id=binder_chain,
+            seq_align_first=True,
+            seq_align_second=True
+        )
+        res_dict["parental_binder_backbone_rmsd"] = parental_binder_backbone_rmsd
 
     return res_dict
 
@@ -274,15 +287,22 @@ def compute_rmsd_table(df, pred_col, monomer_col, backbone_col,
                        compute_monomer_rmsd=True,
                        compute_target_rmsd=True,
                        compute_hotspot_rmsd=True,
+                       compute_parental_binder_rmsd=False,
                        binder_chain="A",
-                       target_chain="B"):
+                       target_chain="B",
+                       monomer_chain="A"):
     tqdm.tqdm.pandas()
 
-    # Define the keys we expect to see in the output to handle failures gracefully
+    # Use the exact output keys on failure so error rows never introduce mismatched columns (BUG-08 fix)
     expected_keys = []
-    if compute_monomer_rmsd: expected_keys.append("monomer_rmsd")
-    if compute_target_rmsd: expected_keys.append("target_rmsd")
-    if compute_hotspot_rmsd: expected_keys.append("hotspot_rmsd")
+    if compute_monomer_rmsd:
+        expected_keys.append("binder_complex_monomer_rmsd")
+    if compute_target_rmsd:
+        expected_keys.append("target_complex_backbone_rmsd")
+    if compute_hotspot_rmsd:
+        expected_keys.append("binder_complex_backbone_target_aligned_rmsd")
+    if compute_parental_binder_rmsd:
+        expected_keys.append("parental_binder_backbone_rmsd")
 
     def row_fn(x):
         try:
@@ -291,7 +311,11 @@ def compute_rmsd_table(df, pred_col, monomer_col, backbone_col,
             if pd.isna(pred_pdb):
                 raise ValueError(f"Prediction PDB path is NaN for row {x.name}")
 
-            backbone_pdb = x[backbone_col] if (compute_target_rmsd or compute_hotspot_rmsd) else None
+            backbone_pdb = (
+                x[backbone_col]
+                if (compute_target_rmsd or compute_hotspot_rmsd or compute_parental_binder_rmsd)
+                else None
+            )
             monomer_pdb = x[monomer_col] if compute_monomer_rmsd else None
 
             return compute_rmsd_between_pdbs(
@@ -299,8 +323,10 @@ def compute_rmsd_table(df, pred_col, monomer_col, backbone_col,
                 compute_monomer_rmsd=compute_monomer_rmsd,
                 compute_target_rmsd=compute_target_rmsd,
                 compute_hotspot_rmsd=compute_hotspot_rmsd,
+                compute_parental_binder_rmsd=compute_parental_binder_rmsd,
                 binder_chain=binder_chain,
-                target_chain=target_chain
+                target_chain=target_chain,
+                monomer_chain=monomer_chain,
             )
         except Exception as e:
             # Print the error for debugging, but don't stop the whole table
@@ -328,6 +354,7 @@ def main():
     parser.add_argument("-backbone_col", default="rfd_backbone_path", help="Column name for the diffused backbone (binder A + target B) PDB file.")
     parser.add_argument("--binder_chain", default="A", help="Chain ID for the binder (default: A)")
     parser.add_argument("--target_chain", default="B", help="Chain ID for the target (default: B)")
+    parser.add_argument("--monomer_chain", default="A", help="Chain ID in the monomer PDB (default: A)")
     ## Options to specifcy which RMSD to compute
     parser.add_argument("--compute_monomer_rmsd", action="store_true", default=None,
                         help="Compute binder monomer RMSD (binder A vs monomer A).")
@@ -335,6 +362,8 @@ def main():
                         help="Compute target backbone RMSD (target B vs complex B).")
     parser.add_argument("--compute_hotspot_rmsd", action="store_true", default=None,
                         help="Compute hotspot RMSD (binder A vs complex A after aligning target B).")
+    parser.add_argument("--compute_parental_binder_rmsd", action="store_true", default=False,
+                        help="Compute direct binder backbone RMSD against parental binder chain.")
     parser.add_argument("--all", action="store_true", default=True,
                         help="Compute all types of RMSD. Ignored if any specific --compute_* flag is set.")
 
@@ -375,8 +404,10 @@ def main():
         compute_monomer_rmsd=args.compute_monomer_rmsd,
         compute_target_rmsd=args.compute_target_rmsd,
         compute_hotspot_rmsd=args.compute_hotspot_rmsd,
+        compute_parental_binder_rmsd=args.compute_parental_binder_rmsd,
         binder_chain=args.binder_chain,
-        target_chain=args.target_chain
+        target_chain=args.target_chain,
+        monomer_chain=args.monomer_chain,
     )
     merged_df.to_csv(output_path, index=False)
     print(f"RMSD table saved to {output_path}")

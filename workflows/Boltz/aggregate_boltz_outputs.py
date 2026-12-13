@@ -9,40 +9,51 @@ from itertools import combinations
 import tqdm
 import argparse
 
-def load_boltz(pred_dir,colab_input=None,output_format="pdb"):
+def extract_boltz_binder_plddt(pdb_path, plddt_path, binder_chain="A"):
+    """Compute mean pLDDT across binder chain residues from Boltz plddt_*.npz (0-1 scale)."""
+    if not plddt_path or not os.path.exists(plddt_path):
+        return np.nan
+    try:
+        plddt_arr = np.load(plddt_path)["plddt"]
+        start, end = get_chain_absolute_indices(pdb_path, binder_chain)
+        return float(np.mean(plddt_arr[start:end + 1]))
+    except Exception:
+        return np.nan
+
+
+def load_boltz(pred_dir, colab_input=None, output_format="pdb", binder_chain="A"):
     """
     Given the boltz prediction output directory, load all the availalbe metrics including:
     - metrics in the confidence json file (ex: iptm, plddt)
+    - binder chain mean pLDDT extracted from plddt_*.npz (Binder_pLDDT)
     - if generated, metrics from the ipsae file
     - if generated, rosetta metrics from running bindcraft_util
     """
     prediction_dir = pred_dir
-    all_pdb_dirs = os.listdir(prediction_dir)
+    all_pdb_dirs = sorted(os.listdir(prediction_dir))
     results_df_rows = []
     confidence_rows = []
     pae_rows = []
     for pdb_dir_name in all_pdb_dirs:
-        pdb_dir_path = os.path.join(prediction_dir,pdb_dir_name)
-        all_pdbs_paths = glob.glob(os.path.join(pdb_dir_path,f"{pdb_dir_name}_model*.{output_format}"))
+        pdb_dir_path = os.path.join(prediction_dir, pdb_dir_name)
+        if not os.path.isdir(pdb_dir_path):
+            continue
+        all_pdbs_paths = sorted(glob.glob(os.path.join(pdb_dir_path, f"{pdb_dir_name}_model*.{output_format}")))
         ## Infer the number of samples from the number of pdbs
         for pdb_path in all_pdbs_paths:
-            pdb_name = os.path.basename(pdb_path).replace(".pdb","")
-            confidence_path = os.path.join(pdb_dir_path,f"confidence_{pdb_name}.json")
-            pae_path = os.path.join(pdb_dir_path,f"pae_{pdb_name}.npz")
-            pae_json_path = os.path.join(pdb_dir_path,f"pae_{pdb_name}.json") # This assumes the pae json was pre-extracted
-            plddt_path = os.path.join(pdb_dir_path,f"plddt_{pdb_name}.npz")
-            ## Extract sequences
-            ## So slow
-            #chain_a_seq,chain_b_seq = extract_boltz_seq(pdb_path)
-            res_json  = {
+            pdb_name = os.path.splitext(os.path.basename(pdb_path))[0]
+            confidence_path = os.path.join(pdb_dir_path, f"confidence_{pdb_name}.json")
+            pae_path = os.path.join(pdb_dir_path, f"pae_{pdb_name}.npz")
+            pae_json_path = os.path.join(pdb_dir_path, f"pae_{pdb_name}.json") # This assumes the pae json was pre-extracted
+            plddt_path = os.path.join(pdb_dir_path, f"plddt_{pdb_name}.npz")
+            res_json = {
                 "prediction_name": pdb_dir_name,
                 "pdb_model_name": pdb_name,
                 "pdb_path": pdb_path,
                 "confidence_path": confidence_path,
                 "pae_path": pae_path,
-                "plddt_path": plddt_path
-                #"binder_seq":chain_a_seq,
-                #"target_seq":chain_b_seq
+                "plddt_path": plddt_path,
+                "Binder_pLDDT": extract_boltz_binder_plddt(pdb_path, plddt_path, binder_chain=binder_chain),
             }
             results_df_rows.append(res_json)
 
@@ -56,35 +67,35 @@ def load_boltz(pred_dir,colab_input=None,output_format="pdb"):
             else:
                 print("slow pae")
                 ## Slow
-                extracted_pae = extract_boltz_pae_npz(pdb_path,pae_path)
-                pae_rows.append(extracted_pae)
+                extracted_pae = extract_boltz_pae_npz(pdb_path, pae_path, binder_chain=binder_chain)
+                pae_rows.append(pd.DataFrame([extracted_pae]))
 
     results_df = pd.DataFrame(results_df_rows)
-    if len(confidence_rows)==0:
+    if len(confidence_rows) == 0:
         print(f"Warning: No results found in directory {pred_dir}. Returning empty dataframe")
         return pd.DataFrame()
         
-    confidence_df = pd.concat(confidence_rows,ignore_index=True)
-    pae_df = pd.concat(pae_rows,ignore_index=True)
-    merged_df = pd.concat([results_df,confidence_df,pae_df],axis=1)
+    confidence_df = pd.concat(confidence_rows, ignore_index=True)
+    pae_df = pd.concat(pae_rows, ignore_index=True)
+    merged_df = pd.concat([results_df, confidence_df, pae_df], axis=1)
 
     if colab_input:
         colab_input_df = pd.read_csv(colab_input)
         colab_input_df["chain_a_seq"] = colab_input_df["sequence"].apply(lambda x: x.split(":")[0])
         colab_input_df["chain_b_seq"] = colab_input_df["sequence"].apply(lambda x: x.split(":")[1])
-        merged_df = merged_df.merge(colab_input_df[["id","chain_a_seq","chain_b_seq"]],left_on="prediction_name",right_on="id",how="left")
+        merged_df = merged_df.merge(colab_input_df[["id", "chain_a_seq", "chain_b_seq"]], left_on="prediction_name", right_on="id", how="left")
     
     ## Load ipsae outputs
     ipsae_df = load_ipsae_dir(prediction_dir)
     if len(ipsae_df) > 0:
         ipsae_df["pdb_model_name"] = ipsae_df["Model"].apply(lambda x: os.path.basename(x))
-        merged_df = merged_df.merge(ipsae_df,on='pdb_model_name',how="left")
+        merged_df = merged_df.merge(ipsae_df, on="pdb_model_name", how="left")
         
     ## Load rosetta/bindcraft util outputs
     combined_interface_df = load_interface_dir(prediction_dir)
     if len(combined_interface_df) > 0:
-        combined_interface_df["pdb_model_name"] = combined_interface_df["binder_path"].apply(lambda x: os.path.basename(x).replace(".pdb",""))
-        merged_df = merged_df.merge(combined_interface_df,on="pdb_model_name",how="left")
+        combined_interface_df["pdb_model_name"] = combined_interface_df["binder_path"].apply(lambda x: os.path.splitext(os.path.basename(x))[0])
+        merged_df = merged_df.merge(combined_interface_df, on="pdb_model_name", how="left")
     return merged_df
 
 def load_pdb_ipsae(pdb,max_only=True):
@@ -113,7 +124,7 @@ def load_pdb_ipsae(pdb,max_only=True):
     ipsae_txt = os.path.join(pdb_dir,f"{pdb_basename}_{pae_cutoff}_{dist_cutoff}.txt")
     ## TODO: do some additional logic with the other two files
     ## For now just return the plain interchain ipsae metric
-    ipsae_df = pd.read_csv(ipsae_txt,sep="\s+")
+    ipsae_df = pd.read_csv(ipsae_txt, sep=r"\s+")
     if max_only:
         # Identify all unique chain pairs present in the file
         pairs = ipsae_df[ipsae_df["Type"] == "asym"][["Chn1", "Chn2"]].drop_duplicates()
@@ -162,9 +173,12 @@ def load_ipsae_dir(dir):
     """
     For each pdb in the given directory, combine the ipsae outputs
     """
-    dir_pdbs = glob.glob(f"{dir}/**/*.pdb")
-    combined_ipsae_df = pd.concat([load_pdb_ipsae(pdb,max_only=True) for pdb in dir_pdbs],ignore_index=True)
-    return combined_ipsae_df
+    dir_pdbs = sorted(glob.glob(f"{dir}/**/*.pdb", recursive=True))
+    dfs = [load_pdb_ipsae(pdb, max_only=True) for pdb in dir_pdbs]
+    dfs = [df for df in dfs if not df.empty]
+    if not dfs:
+        return pd.DataFrame()
+    return pd.concat(dfs, ignore_index=True)
 
 def load_interface_dir(dir):
     interface_dfs = glob.glob(f"{dir}/**/*.tsv")
@@ -199,7 +213,7 @@ def extract_boltz_seq(pdb_path, chains=("A", "B")):
     return result
     
 
-def extract_boltz_pae_npz(pdb_path, pae_path):
+def extract_boltz_pae_npz(pdb_path, pae_path, binder_chain="A", target_chain="B"):
     # Load the PAE matrix from Boltz output
     pae_file = np.load(pae_path)["pae"]
     # 1. Identify all unique chains in the PDB file
@@ -223,6 +237,7 @@ def extract_boltz_pae_npz(pdb_path, pae_path):
         pae_res[f"pae_chain_{chain_id}"] = np.mean(intra_slice)
     # 3. Calculate Inter-chain PAE: pae_interaction_<chain1>_<chain2>
     # combinations(chains, 2) ensures we calculate each pair only once (e.g., A-B)
+    inter_keys = []
     for c1, c2 in combinations(chains, 2):
         s1, e1 = chain_idx_map[c1]
         s2, e2 = chain_idx_map[c2]        
@@ -232,10 +247,23 @@ def extract_boltz_pae_npz(pdb_path, pae_path):
         pae_inter2 = np.mean(pae_file[s2:e2+1, s1:e1+1])
         # Calculate the symmetric mean interaction
         pae_interaction = (pae_inter1 + pae_inter2) / 2
-        pae_res[f"pae_interaction_{c1}_{c2}"] = pae_interaction
+        key = f"pae_interaction_{c1}_{c2}"
+        pae_res[key] = pae_interaction
+        inter_keys.append(key)
 
-    # For backwards compatibility, make pae_interaction the value between chain A and B
-    pae_res[f"pae_interaction"] = pae_res[f"pae_interaction_A_B"]
+    preferred = [
+        f"pae_interaction_{binder_chain}_{target_chain}",
+        f"pae_interaction_{target_chain}_{binder_chain}",
+        "pae_interaction_A_B",
+    ]
+    for key in preferred:
+        if key in pae_res:
+            pae_res["pae_interaction"] = pae_res[key]
+            break
+    else:
+        if inter_keys:
+            pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
+
     pae_res_serialized = {
         k: round(float(v), 4) for k, v in pae_res.items()
     }
@@ -266,14 +294,16 @@ def find_predictions_dirs(parent_dir):
                 predictions_dirs.append(os.path.join(root, d))
     return predictions_dirs
 
-def load_all_boltz_dfs(pred_dir,colab_input=None):
-    all_dirs_to_load = find_predictions_dirs(pred_dir)
-    #print(all_dirs_to_load)
+def load_all_boltz_dfs(pred_dir, colab_input=None, binder_chain="A"):
+    all_dirs_to_load = sorted(find_predictions_dirs(pred_dir))
     all_dfs = [
-        load_boltz(subdir,colab_input) for subdir in tqdm.tqdm(all_dirs_to_load)
+        load_boltz(subdir, colab_input, binder_chain=binder_chain)
+        for subdir in tqdm.tqdm(all_dirs_to_load)
     ]
-    combined_df = pd.concat(all_dfs)
-    return combined_df
+    non_empty = [df for df in all_dfs if not df.empty]
+    if not non_empty:
+        return pd.DataFrame()
+    return pd.concat(non_empty, ignore_index=True)
 
 def main():
     """
@@ -286,11 +316,13 @@ def main():
                         help="Path to the input CSV file from a Colab notebook.")
     parser.add_argument("--output_csv", type=str, default=None,
                         help="Path to save the output CSV file.")
+    parser.add_argument("--binder_chain", type=str, default="A",
+                        help="Chain ID of the binder for Binder_pLDDT extraction (default: A).")
     
     args = parser.parse_args()
 
     print(f"Loading data from directory: {args.pred_dir}")
-    merged_df = load_all_boltz_dfs(args.pred_dir, args.colab_input)
+    merged_df = load_all_boltz_dfs(args.pred_dir, args.colab_input, binder_chain=args.binder_chain)
     
     if not merged_df.empty:
         if args.output_csv:
