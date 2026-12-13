@@ -1,0 +1,58 @@
+# CARPNN 独立服务接口说明
+
+- **需求编号**：4、5、6、9、10、11、12、13
+- **启动方式**：`python -m carpnn.service --config config/local.json`（或使用 `scripts/start_carpnn_service.sh` 启动独立 tmux 会话）
+- **认证方式**：若环境配置了 `CARPNN_API_KEY`（或密钥文件 `CARPNN_API_KEY_FILE`），除 `GET /health` 外所有接口均须在请求头携带 `X-API-Key`。
+
+## 1. 接口清单
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /health` | 返回服务状态、当前运行 Git 提交号、配置的输出目录、排队/运行中任务数、GPU 标识与磁盘余量 |
+| `GET /api/v1/defaults` | 返回只读官方默认过滤配置（`filters/Boltz1_default_filters.json`）、SHA256、全部 37 类 / 18 类启用指标清单、默认任务参数及阈值覆盖规则说明 |
+| `POST /api/v1/jobs` | 提交整批 CARPNN 亲本优化任务，校验全部参数后返回 `202 Accepted` 及初始任务快照 |
+| `GET /api/v1/jobs` | 查询最近任务列表（支持 `?limit=100`） |
+| `GET /api/v1/jobs/{job_id}` | 查询任务实时进度（`status`, `stage`, `progress_percent`, `message`, `delivery_status`, `delivery_complete`） |
+| `GET /api/v1/jobs/{job_id}/report` | 任务结束后返回整批报告 JSON（含全部候选指标、最终入选名单、单体/复合物结构附件清单及必选分析完成证据；任务未结束返回 `409`） |
+| `GET /api/v1/jobs/{job_id}/artifacts/{relpath}` | 下载任务产出文件（如 `delivery/all_candidates_metrics.tsv`、`delivery/selected_candidates.tsv`、`delivery/selected_candidates.fasta`、`delivery/complex_structures/*.pdb`、`delivery/monomer_structures/*.pdb`、`effective_config.json`、`msa_egress_audit.json`、`job.log`），拒绝路径穿越 |
+| `POST /api/v1/jobs/{job_id}/cancel` | 取消排队中或运行中的任务，产出 `interrupted` 非最终记录并保留日志 |
+
+## 2. 提交任务请求体（`POST /api/v1/jobs`）
+
+输入结构支持 `parental_pdb_base64`（推荐，供远端后端调用）或服务器本机路径 `parental_pdb_path` 二选一。
+
+```json
+{
+  "job_id": "opt-bcma-001",
+  "parental_filename": "parental_complex.pdb",
+  "parental_pdb_base64": "<base64-encoded PDB>",
+  "parental_name": "design01",
+  "target_name": "BCMA",
+  "design_chain": "A",
+  "target_chain": "B",
+  "interface_designs": 5,
+  "non_interface_designs": 5,
+  "min_hamming_distance": 5,
+  "threshold_overrides": {
+    "dG": -5.0,
+    "monomer_RMSD": 3.5,
+    "InterfaceAAs": {"K": 3, "M": 3}
+  }
+}
+```
+
+### 参数与阈值规则
+
+1. 未传入 `threshold_overrides` 中某项指标时，沿用 `filters/Boltz1_default_filters.json` 的官方默认范围与阈值，字段缺失不会缩小官方默认启用范围。
+2. 明确传入某项官方默认启用指标的阈值时，该阈值统一作用于 Boltz2 全部 5 份输出（`1_` 至 `5_`）及 `Average_`。
+3. 传入未在官方默认启用的指标或 `null` 阈值会返回 `422 INVALID_PARAMETERS`。
+4. 每个任务在 `<output_dir>/<job_id>/effective_config.json` 独立留存生效配置与版本提交号，剔除凭据，不修改官方默认 JSON，也不影响其他任务。
+
+## 3. 整批交付状态（`delivery_status`）
+
+| `delivery_status` | `delivery_complete` | 含义 |
+| --- | --- | --- |
+| `completed_with_hits` | `true` | 全部必选分析（含 AF2 单体分析）完成，无必需指标缺失，且每条入选结果均一一对应全部指标、单体 PDB 与复合物 PDB |
+| `completed_zero_hits` | `true` | 全部必选分析完成且必需指标齐全，按规则无候选入选，报告注明入选数为 0 并附必选分析完成证据 |
+| `incomplete_delivery` | `false` | 缺少任一必选分析、必需指标或入选结果的结构附件，`missing_items` 逐项列出缺失内容 |
+| `interrupted` | `false` | 任务中断或取消，保留日志，`final_report` 为 `false`，部分产出文件不作为最终报告 |

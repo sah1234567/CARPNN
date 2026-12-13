@@ -1,0 +1,307 @@
+"""Simulated backend caller tests for CARPNN HTTP service (Requirements #9, #10, #11, #12)."""
+
+import base64
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+try:
+    import pandas as pd
+except ImportError:  # pragma: no cover
+    pd = None
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_FILTERS = ROOT / "filters" / "Boltz1_default_filters.json"
+
+SAMPLE_PDB = (
+    "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C  \n"
+    "TER\n"
+    "ATOM      2  CA  ALA B   1       3.500   0.000   0.000  1.00 90.00           C  \n"
+    "TER\n"
+    "END\n"
+)
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict | None = None, api_key: str | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if api_key is not None:
+        headers["X-API-Key"] = api_key
+    req = Request(url, data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def _http_raw(url: str, *, api_key: str | None = None):
+    headers = {"X-API-Key": api_key} if api_key is not None else {}
+    req = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read()
+    except HTTPError as err:
+        return err.code, err.read()
+
+
+@unittest.skipIf(pd is None, "pandas not installed in this interpreter")
+class ServiceAPISimulatedCallerTest(unittest.TestCase):
+    def setUp(self):
+        from carpnn import config, delivery, pipeline_v2
+        from carpnn.service import create_server
+
+        self.config = config
+        self.delivery = delivery
+        self.pipeline_v2 = pipeline_v2
+        self.create_server = create_server
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.api_key = "test-caller-secret-key"
+
+        self.dep = self.config.DeploymentConfig.load(
+            repo_root=ROOT,
+            env={
+                "CARPNN_OUTPUT_DIR": str(self.tmp_path / "service_runs"),
+                "CARPNN_API_KEY": self.api_key,
+            },
+        )
+        self.behavior_by_job: dict[str, str] = {}
+        self.cancel_gate = threading.Event()
+        self.running_started = threading.Event()
+
+        def mock_executor(*, job_id, input_pdb, params, deployment, job_dir, on_progress=None, cancel_event=None):
+            mode = self.behavior_by_job.get(job_id, "with_hits")
+            eff = self.config.create_effective_task_config(params, deployment, job_id=job_id)
+            self.config.archive_task_config(job_dir, eff)
+            if on_progress:
+                on_progress("interface_analysis", 20, "mock interface")
+            if mode == "block_for_cancel":
+                self.running_started.set()
+                while not (cancel_event and cancel_event.is_set()):
+                    time.sleep(0.02)
+                self.delivery.build_interrupted_report(
+                    job_id=job_id,
+                    job_dir=job_dir,
+                    failed_stage="boltz_complex_prediction",
+                    reason="JobCancelledError: cancelled by caller",
+                    completed_stages=["interface_analysis"],
+                    effective_config=eff,
+                    log_path=str(job_dir / "job.log"),
+                )
+                (job_dir / "job.log").write_text("cancelled mid-run\n", encoding="utf-8")
+                raise self.pipeline_v2.JobCancelledError("cancelled by caller")
+
+            mono = job_dir / "raw_monomer.pdb"
+            comp = job_dir / "raw_complex.pdb"
+            comp.write_text(SAMPLE_PDB, encoding="utf-8")
+            if mode != "missing_monomer_attachment":
+                mono.write_text(SAMPLE_PDB, encoding="utf-8")
+
+            passed = mode in ("with_hits", "missing_monomer_attachment")
+            df = pd.DataFrame(
+                [
+                    {
+                        "prediction_name": f"{params.parental_name}_int_0001__{params.target_name}",
+                        "binder_name": f"{params.parental_name}_int_0001",
+                        "binder_sequence": "ACDEFGHIKLM",
+                        "Average_ipSAE": 0.91,
+                        "Average_dG": -32.5,
+                        "Average_dG/dSASA": -2.1,
+                        "Average_monomer_RMSD": 1.2,
+                        "Average_monomer_lDDT": 91.5,
+                        "Average_Binder_pLDDT": 0.92,
+                        "representative_complex_pdb": str(comp),
+                        "monomer_pdb": str(mono),
+                        "unmet_conditions": [] if passed else ["Average_dG"],
+                        "missing_required_conditions": [],
+                        "unmet_conditions_length": 0 if passed else 1,
+                        "missing_required_count": 0,
+                        "passed_filters": passed,
+                    }
+                ]
+            )
+            sel = df if passed else df.iloc[0:0]
+            return self.delivery.build_batch_delivery(
+                job_id=job_id,
+                job_dir=job_dir,
+                all_candidates_df=df,
+                selected_df=sel,
+                completed_stages=self.delivery.REQUIRED_MANDATORY_STAGES,
+                effective_config=eff,
+                monomer_evidence={"completed": True, "candidates_covered": 1},
+            )
+
+        self.server, self.manager = self.create_server(
+            self.dep, host="127.0.0.1", port=0, executor=mock_executor
+        )
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.manager.shutdown()
+
+    def _wait_terminal(self, job_id: str, timeout: float = 5.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, snap = _http_json(f"{self.base_url}/api/v1/jobs/{job_id}", api_key=self.api_key)
+            self.assertEqual(code, 200)
+            if snap["status"] in ("completed", "incomplete", "failed", "cancelled"):
+                return snap
+            time.sleep(0.03)
+        self.fail(f"Job {job_id} did not reach terminal state in time")
+
+    def test_auth_health_defaults_and_all_four_delivery_scenarios(self):
+        before_sha = self.config.sha256_file(DEFAULT_FILTERS)
+        b64 = base64.b64encode(SAMPLE_PDB.encode("utf-8")).decode("ascii")
+
+        # Health open; API requires X-API-Key
+        st, health = _http_json(f"{self.base_url}/health")
+        self.assertEqual(st, 200)
+        self.assertEqual(health["status"], "ok")
+        self.assertTrue(health["api_auth_enabled"])
+
+        st_unauth, _ = _http_json(f"{self.base_url}/api/v1/defaults")
+        self.assertEqual(st_unauth, 401)
+
+        st_def, defs = _http_json(f"{self.base_url}/api/v1/defaults", api_key=self.api_key)
+        self.assertEqual(st_def, 200)
+        self.assertEqual(defs["filter_schema"]["total_top_level_keys"], 222)
+        self.assertEqual(len(defs["filter_schema"]["enabled_categories"]), 18)
+        self.assertEqual(len(defs["filter_schema"]["enabled_top_level_keys"]), 61)
+
+        # Scenario 1: completed_with_hits + custom override + artifact downloads
+        self.behavior_by_job["sim-hit"] = "with_hits"
+        st, sub = _http_json(
+            f"{self.base_url}/api/v1/jobs",
+            method="POST",
+            api_key=self.api_key,
+            body={
+                "job_id": "sim-hit",
+                "parental_filename": "p.pdb",
+                "parental_pdb_base64": b64,
+                "interface_designs": 2,
+                "non_interface_designs": 3,
+                "min_hamming_distance": 4,
+                "threshold_overrides": {"dG": -10.0},
+            },
+        )
+        self.assertEqual(st, 202)
+        snap = self._wait_terminal("sim-hit")
+        self.assertEqual(snap["status"], "completed")
+        self.assertEqual(snap["delivery_status"], "completed_with_hits")
+        self.assertTrue(snap["delivery_complete"])
+
+        st_rep, rep = _http_json(f"{self.base_url}/api/v1/jobs/sim-hit/report", api_key=self.api_key)
+        self.assertEqual(st_rep, 200)
+        self.assertEqual(rep["summary"]["selected_count"], 1)
+        sel0 = rep["selected_candidates"][0]
+        # Download complex PDB, monomer PDB, TSV, and effective_config.json
+        for rel in (
+            f"delivery/{sel0['complex_structure']['relative_path']}",
+            f"delivery/{sel0['monomer_structure']['relative_path']}",
+            "delivery/all_candidates_metrics.tsv",
+            "effective_config.json",
+        ):
+            code, raw = _http_raw(f"{self.base_url}/api/v1/jobs/sim-hit/artifacts/{rel}", api_key=self.api_key)
+            self.assertEqual(code, 200)
+            self.assertGreater(len(raw), 10)
+            self.assertNotIn(self.api_key.encode(), raw)
+
+        # Path traversal blocked
+        code_trav, _ = _http_raw(
+            f"{self.base_url}/api/v1/jobs/sim-hit/artifacts/..%2F..%2Fetc%2Fpasswd", api_key=self.api_key
+        )
+        self.assertIn(code_trav, (400, 403, 404))
+
+        # Scenario 2: completed_zero_hits (and verify Job A override did NOT leak!)
+        self.behavior_by_job["sim-zero"] = "zero_hits"
+        st, _ = _http_json(
+            f"{self.base_url}/api/v1/jobs",
+            method="POST",
+            api_key=self.api_key,
+            body={"job_id": "sim-zero", "parental_filename": "p.pdb", "parental_pdb_base64": b64},
+        )
+        self.assertEqual(st, 202)
+        snap_z = self._wait_terminal("sim-zero")
+        self.assertEqual(snap_z["delivery_status"], "completed_zero_hits")
+        self.assertTrue(snap_z["delivery_complete"])
+        _, cfg_z_raw = _http_raw(f"{self.base_url}/api/v1/jobs/sim-zero/artifacts/effective_config.json", api_key=self.api_key)
+        cfg_z = json.loads(cfg_z_raw.decode("utf-8"))
+        self.assertEqual(cfg_z["effective_filters"]["Average_dG"]["threshold"], 0)
+        self.assertIsNone(cfg_z["effective_filters"]["3_dG"]["threshold"])
+
+        # Scenario 3: incomplete_delivery (missing monomer attachment)
+        self.behavior_by_job["sim-inc"] = "missing_monomer_attachment"
+        st, _ = _http_json(
+            f"{self.base_url}/api/v1/jobs",
+            method="POST",
+            api_key=self.api_key,
+            body={"job_id": "sim-inc", "parental_filename": "p.pdb", "parental_pdb_base64": b64},
+        )
+        self.assertEqual(st, 202)
+        snap_inc = self._wait_terminal("sim-inc")
+        self.assertEqual(snap_inc["status"], "incomplete")
+        self.assertEqual(snap_inc["delivery_status"], "incomplete_delivery")
+        self.assertFalse(snap_inc["delivery_complete"])
+        _, rep_inc = _http_json(f"{self.base_url}/api/v1/jobs/sim-inc/report", api_key=self.api_key)
+        self.assertFalse(rep_inc["delivery_complete"])
+        self.assertTrue(any("missing_monomer_structure" in x for x in rep_inc["missing_items"]))
+
+        # Scenario 4: interrupted / cancelled job
+        self.behavior_by_job["sim-cancel"] = "block_for_cancel"
+        st, _ = _http_json(
+            f"{self.base_url}/api/v1/jobs",
+            method="POST",
+            api_key=self.api_key,
+            body={"job_id": "sim-cancel", "parental_filename": "p.pdb", "parental_pdb_base64": b64},
+        )
+        self.assertEqual(st, 202)
+        self.assertTrue(self.running_started.wait(timeout=3.0))
+        # While running, /report must return 409 Conflict
+        st_early, _ = _http_json(f"{self.base_url}/api/v1/jobs/sim-cancel/report", api_key=self.api_key)
+        self.assertEqual(st_early, 409)
+        # Cancel
+        st_can, _ = _http_json(f"{self.base_url}/api/v1/jobs/sim-cancel/cancel", method="POST", api_key=self.api_key)
+        self.assertEqual(st_can, 200)
+        snap_can = self._wait_terminal("sim-cancel")
+        self.assertEqual(snap_can["status"], "cancelled")
+        self.assertEqual(snap_can["delivery_status"], "interrupted")
+        self.assertFalse(snap_can["delivery_complete"])
+        _, rep_can = _http_json(f"{self.base_url}/api/v1/jobs/sim-cancel/report", api_key=self.api_key)
+        self.assertFalse(rep_can["final_report"])
+
+        # Invalid parameters rejected upfront with 422
+        st_bad, _ = _http_json(
+            f"{self.base_url}/api/v1/jobs",
+            method="POST",
+            api_key=self.api_key,
+            body={
+                "job_id": "sim-bad",
+                "parental_filename": "p.pdb",
+                "parental_pdb_base64": b64,
+                "threshold_overrides": {"PackStat": 0.5},
+            },
+        )
+        self.assertEqual(st_bad, 422)
+
+        # Official default JSON untouched
+        self.assertEqual(before_sha, self.config.sha256_file(DEFAULT_FILTERS))
+
+
+if __name__ == "__main__":
+    unittest.main()
