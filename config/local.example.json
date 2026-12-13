@@ -1,3 +1,12 @@
 {
-  "output_dir": "./outputs"
+  "output_dir": "./outputs",
+  "host": "127.0.0.1",
+  "port": 8210,
+  "gpu_id": null,
+  "max_concurrent_jobs": 1,
+  "default_filters_path": "filters/Boltz1_default_filters.json",
+  "msa_server_url": "https://api.colabfold.com",
+  "msa_egress_policy": "target_only",
+  "msa_timeout_seconds": 600,
+  "tools": {}
 }

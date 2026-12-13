@@ -38,9 +38,14 @@ class RepositoryFilesTest(unittest.TestCase):
         self.git("add", "--all")
         return set(self.git("ls-files").splitlines()) - {".gitignore"}
 
-    def test_example_uses_only_an_ignored_relative_output(self):
+    def test_example_uses_only_an_ignored_relative_output_and_no_secrets(self):
         settings = json.loads((ROOT / EXAMPLE).read_text(encoding="utf-8"))
-        self.assertEqual(settings, {"output_dir": "./outputs"})
+        self.assertEqual(settings["output_dir"], "./outputs")
+        self.assertFalse(Path(settings["output_dir"]).is_absolute())
+        self.assertFalse(Path(settings["default_filters_path"]).is_absolute())
+        raw_lower = json.dumps(settings).lower()
+        for forbidden in ("/mnt/", "/home/", "/data1/", "api_key", "password", "token", "secret"):
+            self.assertNotIn(forbidden, raw_lower)
         self.assertEqual(self.stage_files(["outputs/a/report.txt"]), set())
 
     def test_private_files_stay_out_of_index(self):
