@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import threading
 from typing import Any, Callable, Mapping
@@ -35,6 +37,158 @@ AA_3TO1 = {
     "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
 }
+
+MIN_SUBSTRING_MATCH_LEN = 10
+
+
+def extract_pdb_chain_sequences(pdb_source: Path | str | io.TextIOBase) -> dict[str, str]:
+    """Extract standard amino acid sequences per protein chain from model 0 of a PDB file or stream."""
+    parser = PDBParser(QUIET=True)
+    source = str(pdb_source) if isinstance(pdb_source, (str, Path)) else pdb_source
+    structure = parser.get_structure("complex", source)
+    models = list(structure.get_models())
+    if not models:
+        return {}
+    chains: dict[str, str] = {}
+    for chain in models[0]:
+        seq_chars = [
+            AA_3TO1[res.get_resname().strip()]
+            for res in chain
+            if is_aa(res, standard=True) and res.get_resname().strip() in AA_3TO1
+        ]
+        if seq_chars:
+            chains[chain.id] = "".join(seq_chars)
+    return chains
+
+
+def resolve_chains_for_complex(
+    pdb_source: Path | str | io.TextIOBase,
+    *,
+    design_chain: str | None = None,
+    target_chain: str | None = None,
+    target_sequence: str | None = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Resolve and validate (design_chain, target_chain) using optional target_sequence matching."""
+    chain_seqs = extract_pdb_chain_sequences(pdb_source)
+    if not chain_seqs:
+        raise ValueError("No standard protein chains found in input PDB.")
+    chain_lengths = {cid: len(seq) for cid, seq in chain_seqs.items()}
+
+    if target_sequence is None:
+        resolved_design = design_chain or "A"
+        resolved_target = target_chain or "B"
+        if resolved_design not in chain_seqs:
+            raise ValueError(f"design_chain {resolved_design!r} not found in PDB chains {list(chain_seqs)}")
+        if resolved_target not in chain_seqs:
+            raise ValueError(f"target_chain {resolved_target!r} not found in PDB chains {list(chain_seqs)}")
+        if resolved_design == resolved_target:
+            raise ValueError("design_chain and target_chain must differ.")
+        return resolved_design, resolved_target, {
+            "mode": "explicit",
+            "match_type": None,
+            "resolved_design_chain": resolved_design,
+            "resolved_target_chain": resolved_target,
+            "pdb_chain_lengths": chain_lengths,
+        }
+
+    if not isinstance(target_sequence, str):
+        raise ValueError("target_sequence must be a string.")
+    cleaned_target = re.sub(r"\s+", "", target_sequence).upper()
+    if not cleaned_target:
+        raise ValueError("target_sequence must not be empty.")
+    invalid_chars = sorted(set(cleaned_target) - config.STANDARD_AMINO_ACIDS)
+    if invalid_chars:
+        raise ValueError(f"target_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
+
+    # Pass 1: exact sequence match
+    exact_matches = [cid for cid, seq in chain_seqs.items() if seq == cleaned_target]
+    match_type = "exact"
+    matched = exact_matches
+
+    # Pass 2: high-confidence contiguous substring match (handles truncated ectodomains vs full-length target)
+    if not matched:
+        pdb_in_target = [
+            cid for cid, seq in chain_seqs.items() if len(seq) >= MIN_SUBSTRING_MATCH_LEN and seq in cleaned_target
+        ]
+        target_in_pdb = [
+            cid for cid, seq in chain_seqs.items() if len(cleaned_target) >= MIN_SUBSTRING_MATCH_LEN and cleaned_target in seq
+        ]
+        if pdb_in_target and not target_in_pdb:
+            matched, match_type = pdb_in_target, "pdb_subsequence_of_target"
+        elif target_in_pdb and not pdb_in_target:
+            matched, match_type = target_in_pdb, "target_subsequence_of_pdb"
+        elif pdb_in_target or target_in_pdb:
+            matched = sorted(set(pdb_in_target) | set(target_in_pdb))
+            match_type = "substring_ambiguous"
+
+    if not matched:
+        raise ValueError(
+            f"target_sequence (len={len(cleaned_target)}) did not match any protein chain in PDB "
+            f"(available chains: {chain_lengths})."
+        )
+    if len(matched) > 1:
+        raise ValueError(
+            f"target_sequence ambiguously matched multiple PDB chains {matched}; "
+            "specify design_chain and target_chain explicitly."
+        )
+
+    matched_target = matched[0]
+    other_chains = [cid for cid in chain_seqs if cid != matched_target]
+
+    if design_chain is None and target_chain is None:
+        if len(other_chains) != 1:
+            raise ValueError(
+                f"target_sequence matched chain {matched_target!r}, but PDB has {len(other_chains)} other chain(s) "
+                f"{other_chains}; specify design_chain explicitly for non-dimer complexes."
+            )
+        resolved_design, resolved_target = other_chains[0], matched_target
+        mode = "inferred_from_target_sequence"
+    elif design_chain is None and target_chain is not None:
+        if target_chain != matched_target:
+            raise ValueError(
+                f"Explicit target_chain {target_chain!r} conflicts with target_sequence match {matched_target!r}."
+            )
+        if len(other_chains) != 1:
+            raise ValueError(
+                f"target_chain {matched_target!r} verified, but PDB has {len(other_chains)} other chain(s) "
+                f"{other_chains}; specify design_chain explicitly."
+            )
+        resolved_design, resolved_target = other_chains[0], matched_target
+        mode = "inferred_design_from_target_sequence"
+    elif design_chain is not None and target_chain is None:
+        if design_chain not in chain_seqs:
+            raise ValueError(f"Explicit design_chain {design_chain!r} not found in PDB chains {list(chain_seqs)}.")
+        if design_chain == matched_target:
+            raise ValueError(
+                f"Chain swap detected: target_sequence matched chain {matched_target!r}, "
+                "which was passed as design_chain."
+            )
+        resolved_design, resolved_target = design_chain, matched_target
+        mode = "inferred_target_from_target_sequence"
+    else:
+        if design_chain not in chain_seqs:
+            raise ValueError(f"Explicit design_chain {design_chain!r} not found in PDB chains {list(chain_seqs)}.")
+        if design_chain == matched_target:
+            raise ValueError(
+                f"Chain swap detected: target_sequence matched chain {matched_target!r}, "
+                f"which was passed as design_chain (target_chain was {target_chain!r})."
+            )
+        if target_chain != matched_target:
+            raise ValueError(
+                f"Explicit target_chain {target_chain!r} does not match target_sequence "
+                f"(matched chain {matched_target!r})."
+            )
+        resolved_design, resolved_target = design_chain, matched_target
+        mode = "verified_with_target_sequence"
+
+    return resolved_design, resolved_target, {
+        "mode": mode,
+        "match_type": match_type,
+        "matched_target_chain": matched_target,
+        "resolved_design_chain": resolved_design,
+        "resolved_target_chain": resolved_target,
+        "pdb_chain_lengths": chain_lengths,
+    }
 
 
 def prepare_working_complex_pdb(
@@ -200,12 +354,21 @@ def run_service_job(
         if src_pdb.resolve() != copied_input.resolve():
             shutil.copy2(src_pdb, copied_input)
         working_pdb = input_dir / f"{params.parental_name}_working_AB.pdb"
+        resolved_design, resolved_target, chain_resolution = resolve_chains_for_complex(
+            copied_input,
+            design_chain=params.design_chain,
+            target_chain=params.target_chain,
+            target_sequence=params.target_sequence,
+        )
         chain_meta = prepare_working_complex_pdb(
             copied_input,
             working_pdb,
-            design_chain=params.design_chain,
-            target_chain=params.target_chain,
+            design_chain=resolved_design,
+            target_chain=resolved_target,
         )
+        chain_meta["chain_resolution"] = chain_resolution
+        effective_cfg["chain_resolution"] = chain_resolution
+        config.archive_task_config(work_dir, effective_cfg)
 
         iface_jsonl = input_dir / f"{params.parental_name}_interface_residues.jsonl"
         legacy_mpnn.extract_interface_residues(

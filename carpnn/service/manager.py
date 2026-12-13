@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import queue
@@ -184,11 +185,36 @@ class JobManager:
         if unknown_keys:
             raise ServiceError(422, "UNKNOWN_PARAMETERS", f"Unknown request field(s): {sorted(unknown_keys)}")
 
+        # Resolve & validate design_chain / target_chain upfront when target_sequence is supplied
+        chain_resolution: dict[str, Any] | None = None
+        if raw_params.get("target_sequence") is not None:
+            explicit_design = raw_params.get("design_chain")
+            explicit_target = raw_params.get("target_chain")
+            pdb_source: Path | io.StringIO = (
+                io.StringIO(pdb_bytes.decode("utf-8", errors="replace"))
+                if pdb_bytes is not None
+                else src_pdb_path  # type: ignore[assignment]
+            )
+            try:
+                resolved_design, resolved_target, chain_resolution = pipeline_v2.resolve_chains_for_complex(
+                    pdb_source,
+                    design_chain=explicit_design,
+                    target_chain=explicit_target,
+                    target_sequence=raw_params["target_sequence"],
+                )
+            except ValueError as exc:
+                raise ServiceError(422, "INVALID_CHAIN_RESOLUTION", str(exc)) from exc
+            raw_params["design_chain"] = resolved_design
+            raw_params["target_chain"] = resolved_target
+
         try:
             params = config.JobParameters.from_dict(raw_params)
             effective_cfg = config.create_effective_task_config(params, self.deployment, job_id=job_id)
         except ValueError as exc:
             raise ServiceError(422, "INVALID_PARAMETERS", str(exc)) from exc
+
+        if chain_resolution is not None:
+            effective_cfg["chain_resolution"] = chain_resolution
 
         job_dir = (self.deployment.output_dir / job_id).resolve()
         input_dir = job_dir / "input_structure"
@@ -205,10 +231,13 @@ class JobManager:
         with self._lock:
             self._cancel_events[job_id] = threading.Event()
         self._queue.put((job_id, staged_pdb, params))
-        return {
+        resp = {
             **snapshot,
             "filter_override_audit": effective_cfg["filter_override_audit"],
         }
+        if chain_resolution is not None:
+            resp["chain_resolution"] = chain_resolution
+        return resp
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         job = self.store.get_job(job_id)

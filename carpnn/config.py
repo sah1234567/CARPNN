@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Mapping
@@ -303,6 +304,7 @@ class JobParameters:
     target_name: str = "target"
     design_chain: str = "A"
     target_chain: str = "B"
+    target_sequence: str | None = None
     interface_designs: int = 5
     non_interface_designs: int = 5
     all_designs: int = 0
@@ -339,6 +341,16 @@ class JobParameters:
             raise ValueError(f"Invalid target_chain: {self.target_chain!r}")
         if self.design_chain == self.target_chain:
             raise ValueError("design_chain and target_chain must differ")
+        if self.target_sequence is not None:
+            if not isinstance(self.target_sequence, str):
+                raise ValueError("target_sequence must be a string or null")
+            cleaned_seq = re.sub(r"\s+", "", self.target_sequence).upper()
+            if not cleaned_seq:
+                raise ValueError("target_sequence must not be empty")
+            invalid_chars = sorted(set(cleaned_seq) - STANDARD_AMINO_ACIDS)
+            if invalid_chars:
+                raise ValueError(f"target_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
+            self.target_sequence = cleaned_seq
         for field_name in ("interface_designs", "non_interface_designs", "all_designs"):
             val = getattr(self, field_name)
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
