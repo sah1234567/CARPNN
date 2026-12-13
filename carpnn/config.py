@@ -64,7 +64,10 @@ def sanitize_for_archive(obj: Any) -> Any:
         for k, v in obj.items():
             k_lower = str(k).lower()
             if any(frag in k_lower for frag in SENSITIVE_KEY_FRAGMENTS):
-                clean[str(k)] = "<REDACTED>" if v else None
+                if isinstance(v, bool) and (k_lower.endswith("_enabled") or k_lower.endswith("_configured")):
+                    clean[str(k)] = v
+                else:
+                    clean[str(k)] = "<REDACTED>" if v else None
             else:
                 clean[str(k)] = sanitize_for_archive(v)
         return clean
