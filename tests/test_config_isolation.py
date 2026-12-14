@@ -130,6 +130,14 @@ class ConfigIsolationAndOverridesTest(unittest.TestCase):
         after_sha = self.config.sha256_file(DEFAULT_FILTERS)
         self.assertEqual(before_sha, after_sha)
 
+    def test_optional_thresholds_must_be_finite_numbers_or_null(self):
+        for name in ("min_ipsae", "max_net_charge"):
+            for value in (None, 0, 0.5):
+                self.config.JobParameters.from_dict({name: value})
+            for value in (True, "NaN", float("nan"), float("inf"), float("-inf")):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    self.config.JobParameters.from_dict({name: value})
+
     def test_invalid_or_null_overrides_rejected(self):
         defaults, _, _ = self.config.load_official_default_filters(DEFAULT_FILTERS)
         # Non-default-enabled metric (e.g. PackStat) cannot shrink or bypass official scope

@@ -164,6 +164,47 @@ class MetricsAndFilteringFixesTest(unittest.TestCase):
         self.assertAlmostEqual(float(wide.loc[0, "Average_pae_chain_A"]), 1.8, places=6)
         self.assertAlmostEqual(float(wide.loc[0, "Average_pae_chain_B"]), 2.1, places=6)
 
+    def test_missing_dict_key_is_independent_of_other_rows_and_distinct_from_zero(self):
+        rows = pd.DataFrame({
+            "prediction_name": ["partial", "zero"],
+            "pdb_model_name": ["partial_model_0", "zero_model_0"],
+            "InterfaceAAs": ["{'M': 1}", "{'M': 1, 'K': 0}"],
+        })
+        key = "Average_InterfaceAAs"
+        rules = {key: self.default_filters[key]}
+        for frame in (rows.iloc[:1], rows, rows.iloc[::-1]):
+            wide = self.metrics.boltz_to_wide_metrics_df(frame)
+            checked = self.metrics.apply_filters_strict(wide, rules).set_index("prediction_name")
+            self.assertEqual(checked.at["partial", key], {"M": 1.0})
+            self.assertEqual(checked.at["partial", "missing_required_conditions"], [key + "_K"])
+            self.assertFalse(checked.at["partial", "passed_filters"])
+            if "zero" in checked.index:
+                self.assertEqual(checked.at["zero", key]["K"], 0)
+                self.assertTrue(checked.at["zero", "passed_filters"])
+
+    def test_dict_average_requires_valid_values_from_every_model(self):
+        for bad in ({}, {"M": 1}, {"K": None}, {"K": np.nan}, {"K": "bad"}, "invalid", None):
+            with self.subTest(bad=bad):
+                frame = pd.DataFrame({"a": [{"K": 2, "M": 1}], "b": [bad]})
+                avg = self.metrics.average_dicts_across_columns_exact(frame, ["a", "b"]).iloc[0]
+                self.assertNotIn("K", avg or {})
+        frame = pd.DataFrame({"a": [{"K": 2, "M": 1}], "b": [{"K": 0}]})
+        avg = self.metrics.average_dicts_across_columns_exact(frame, ["a", "b"]).iloc[0]
+        self.assertEqual(avg, {"K": 1.0})
+
+    def test_optional_conditions_distinguish_missing_and_below_threshold(self):
+        frame = pd.DataFrame({
+            "Average_ipSAE": [0.5, 0.4, np.nan, np.inf, -np.inf, 0.6],
+            "binder_seq_net_charge": [0, 0, 0, 0, 0, 1],
+        })
+        checked = self.metrics.apply_filters_strict(frame, {}, min_ipsae=0.5, max_net_charge=0)
+        self.assertEqual(checked["selected_for_delivery"].tolist(), [True, False, False, False, False, False])
+        self.assertEqual(checked["missing_required_count"].tolist(), [0, 0, 1, 1, 1, 0])
+        self.assertTrue(checked.at[1, "passed_filters"])
+        self.assertTrue(checked.at[5, "passed_filters"])
+        for idx in (2, 3, 4):
+            self.assertEqual(checked.at[idx, "missing_required_conditions"], ["Average_ipSAE"])
+
 
 if __name__ == "__main__":
     unittest.main()

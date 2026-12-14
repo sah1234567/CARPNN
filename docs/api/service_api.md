@@ -47,6 +47,10 @@
 2. 明确传入某项官方默认启用指标的阈值时，该阈值统一作用于 Boltz2 全部 5 份输出（`1_` 至 `5_`）及 `Average_`。
 3. 传入未在官方默认启用的指标或 `null` 阈值会返回 `422 INVALID_PARAMETERS`。
 4. 每个任务在 `<output_dir>/<job_id>/effective_config.json` 独立留存生效配置与版本提交号，剔除凭据，不修改官方默认 JSON，也不影响其他任务。
+5. `min_ipsae` 和 `max_net_charge` 只接受有限数值或 `null`。设置数值后，对应字段 `Average_ipSAE` 或 `binder_seq_net_charge` 必须有有效数值。未设置或为 `null` 的附加条件不参与检查。
+6. `Average_InterfaceAAs` 按每条记录独立统计。子项在任一参与计算的模型中缺失或无效时，该子项的平均值也视为缺失。明确记录的零值正常参与计算。
+
+已启用的条件缺少必需数据时，该记录不会入选。`missing_required_conditions` 列出缺项，整批状态为 `incomplete_delivery`。数据完整但没有记录满足筛选条件时，整批状态为 `completed_zero_hits`。
 
 ## 3. 整批交付状态（`delivery_status`）
 

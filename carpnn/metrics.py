@@ -135,32 +135,22 @@ def sort_columns_by_feature_group_exact(col_list: Sequence[str]) -> dict[str, li
 
 
 def average_dicts_across_columns_exact(df: pd.DataFrame, cols: Sequence[str]) -> pd.Series:
-    """Compute per-AA average dictionary across models using `ast.literal_eval` (fixes BUG-03)."""
-    all_keys: set[str] = set()
-    for col in cols:
-        for val in df[col].dropna():
-            parsed = parse_interface_aa_dict(val)
-            if parsed:
-                all_keys.update(parsed.keys())
-
-    sorted_keys = sorted(all_keys)
-
-    def average_row(row):
-        if not sorted_keys:
-            return None
-        agg: dict[str, list[float]] = {k: [] for k in sorted_keys}
-        any_valid = False
-        for col in cols:
-            parsed = parse_interface_aa_dict(row[col])
+    """Average only keys with a finite value in every contributing model of this row."""
+    def average_row(row: pd.Series) -> dict[str, float] | None:
+        values: dict[str, list[float]] = defaultdict(list)
+        for raw in row:
+            parsed = parse_interface_aa_dict(raw)
             if not parsed:
-                continue
-            any_valid = True
-            for k in sorted_keys:
-                if k in parsed and parsed[k] is not None and not pd.isna(parsed[k]):
-                    agg[k].append(float(parsed[k]))
-        if not any_valid:
-            return None
-        return {k: float(np.mean(v)) if v else 0.0 for k, v in agg.items()}
+                return None
+            for key, value in parsed.items():
+                if isinstance(key, str) and _is_finite_number(value):
+                    values[key].append(float(value))
+        # Omitted keys reach the strict missing-data check. An explicit zero is valid.
+        return {
+            key: float(np.mean(samples))
+            for key, samples in sorted(values.items())
+            if len(samples) == len(cols)
+        }
 
     return df[list(cols)].apply(average_row, axis=1)
 
@@ -268,8 +258,15 @@ def _is_finite_number(val: Any) -> bool:
         return False
     try:
         return math.isfinite(float(val))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
+
+
+def validate_post_filter_thresholds(*, min_ipsae: float | None, max_net_charge: float | None) -> None:
+    """Reject invalid bounds before comparisons can silently accept NaN."""
+    for name, value in (("min_ipsae", min_ipsae), ("max_net_charge", max_net_charge)):
+        if value is not None and (not isinstance(value, (int, float)) or not _is_finite_number(value)):
+            raise ValueError(f"{name} must be a finite number or null")
 
 
 def evaluate_row_filters_strict(
@@ -324,20 +321,36 @@ def evaluate_row_filters_strict(
 def apply_filters_strict(
     df: pd.DataFrame,
     filter_json: Mapping[str, Any],
+    *,
+    min_ipsae: float | None = None,
+    max_net_charge: float | None = None,
 ) -> pd.DataFrame:
-    """Apply strict filter evaluation across all rows of a wide metrics DataFrame."""
+    """Check required data and distinguish base filters from final selection."""
+    validate_post_filter_thresholds(min_ipsae=min_ipsae, max_net_charge=max_net_charge)
+    post_filters = {}
+    if min_ipsae is not None:
+        post_filters["Average_ipSAE"] = {"threshold": min_ipsae, "higher": True}
+    if max_net_charge is not None:
+        post_filters["binder_seq_net_charge"] = {"threshold": max_net_charge, "higher": False}
+
     out = df.copy()
     unmet_col: list[list[str]] = []
     missing_col: list[list[str]] = []
     passed_col: list[bool] = []
+    selected_col: list[bool] = []
     for _, row in out.iterrows():
         unmet, missing = evaluate_row_filters_strict(row, filter_json)
+        post_unmet, post_missing = evaluate_row_filters_strict(row, post_filters)
+        missing.extend(label for label in post_missing if label not in missing)
+        passed = not unmet and not missing
         unmet_col.append(unmet)
         missing_col.append(missing)
-        passed_col.append(len(unmet) == 0 and len(missing) == 0)
+        passed_col.append(passed)
+        selected_col.append(passed and not post_unmet)
     out["unmet_conditions"] = unmet_col
     out["missing_required_conditions"] = missing_col
     out["unmet_conditions_length"] = [len(x) for x in unmet_col]
     out["missing_required_count"] = [len(x) for x in missing_col]
     out["passed_filters"] = passed_col
+    out["selected_for_delivery"] = pd.Series(selected_col, index=out.index, dtype=bool)
     return out

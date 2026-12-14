@@ -17,7 +17,7 @@ import subprocess
 import sys
 from typing import Any, Mapping
 
-from .metrics import inspect_filter_schema
+from .metrics import inspect_filter_schema, validate_post_filter_thresholds
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -368,6 +368,7 @@ class JobParameters:
             raise ValueError("boltz_diffusion_samples must be between 1 and 5")
         if self.boltz_recycling_steps < 1:
             raise ValueError("boltz_recycling_steps must be >= 1")
+        validate_post_filter_thresholds(min_ipsae=self.min_ipsae, max_net_charge=self.max_net_charge)
         if not isinstance(self.threshold_overrides, Mapping):
             raise ValueError("threshold_overrides must be an object/mapping")
 

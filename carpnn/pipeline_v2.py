@@ -678,15 +678,12 @@ def run_service_job(
         )
 
         effective_filters = effective_cfg["effective_filters"]
-        evaluated_df = metrics.apply_filters_strict(wide_df, effective_filters)
-
-        # Optional explicit post-hoc thresholds (only applied when user sets them)
-        selection_mask = evaluated_df["passed_filters"].astype(bool)
-        if params.max_net_charge is not None:
-            selection_mask = selection_mask & (evaluated_df["binder_seq_net_charge"] <= params.max_net_charge)
-        if params.min_ipsae is not None and "Average_ipSAE" in evaluated_df.columns:
-            selection_mask = selection_mask & (evaluated_df["Average_ipSAE"] >= params.min_ipsae)
-        evaluated_df["selected_for_delivery"] = selection_mask
+        evaluated_df = metrics.apply_filters_strict(
+            wide_df,
+            effective_filters,
+            min_ipsae=params.min_ipsae,
+            max_net_charge=params.max_net_charge,
+        )
 
         sort_by = [c for c in ("Average_ipSAE", "Average_confidence_score") if c in evaluated_df.columns]
         if sort_by:

@@ -100,6 +100,33 @@ class BatchDeliveryCompletenessTest(unittest.TestCase):
             self.assertTrue(report["mandatory_analysis_evidence"]["all_mandatory_stages_completed"])
             self.assertTrue(report["mandatory_analysis_evidence"]["monomer_analysis"]["completed"])
 
+    def test_missing_ipsae_column_is_incomplete_only_when_requested(self):
+        from carpnn import metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = self._make_df(root).drop(columns="Average_ipSAE")
+            unchecked = metrics.apply_filters_strict(frame, {})
+            self.assertTrue(unchecked.at[0, "selected_for_delivery"])
+            self.assertEqual(unchecked.at[0, "missing_required_count"], 0)
+
+            checked = metrics.apply_filters_strict(frame, {}, min_ipsae=0.0)
+            self.assertFalse(checked.at[0, "selected_for_delivery"])
+            self.assertEqual(checked.at[0, "missing_required_conditions"], ["Average_ipSAE"])
+            self.assertEqual(checked.at[0, "missing_required_count"], 1)
+            report = self.delivery.build_batch_delivery(
+                job_id="missing-score",
+                job_dir=root / "missing-score",
+                all_candidates_df=checked,
+                selected_df=checked[checked["selected_for_delivery"]],
+                completed_stages=self.delivery.REQUIRED_MANDATORY_STAGES,
+                effective_config=self._base_effective_cfg(root),
+                monomer_evidence={"completed": True, "candidates_covered": 1},
+            )
+            self.assertEqual(report["delivery_status"], self.delivery.DELIVERY_INCOMPLETE)
+            self.assertFalse(report["final_report"])
+            self.assertTrue(any("Average_ipSAE" in item for item in report["missing_items"]))
+
     def test_case3_missing_structure_or_missing_metric_or_missing_monomer_marked_incomplete(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
