@@ -10,12 +10,20 @@
 | --- | --- |
 | `GET /health` | 返回服务状态、当前运行 Git 提交号、配置的输出目录、排队/运行中任务数、GPU 标识与磁盘余量 |
 | `GET /api/v1/defaults` | 返回只读官方默认过滤配置（`filters/Boltz1_default_filters.json`）、SHA256、全部 37 类 / 18 类启用指标清单、默认任务参数及阈值覆盖规则说明 |
+| `POST /api/v1/jobs/validate` | 按提交规则校验请求，返回生效参数，不创建任务或入队 |
 | `POST /api/v1/jobs` | 提交整批 CARPNN 亲本优化任务，校验全部参数后返回 `202 Accepted` 及初始任务快照 |
 | `GET /api/v1/jobs` | 查询最近任务列表（支持 `?limit=100`） |
 | `GET /api/v1/jobs/{job_id}` | 查询任务实时进度（`status`, `stage`, `progress_percent`, `message`, `delivery_status`, `delivery_complete`） |
 | `GET /api/v1/jobs/{job_id}/report` | 任务结束后返回整批报告 JSON（含全部候选指标、最终入选名单、单体/复合物结构附件清单及必选分析完成证据；任务未结束返回 `409`） |
 | `GET /api/v1/jobs/{job_id}/artifacts/{relpath}` | 下载任务产出文件（如 `delivery/all_candidates_metrics.tsv`、`delivery/selected_candidates.tsv`、`delivery/selected_candidates.fasta`、`delivery/complex_structures/*.pdb`、`delivery/monomer_structures/*.pdb`、`effective_config.json`、`msa_egress_audit.json`、`job.log`），拒绝路径穿越 |
 | `POST /api/v1/jobs/{job_id}/cancel` | 取消排队中或运行中的任务，产出 `interrupted` 非最终记录并保留日志 |
+| `DELETE /api/v1/jobs/{job_id}` | 永久删除已结束任务的服务端记录和任务目录（含输入副本、配置、日志与结果） |
+
+### 校验参数与删除任务
+
+- 校验使用第 2 节的完整请求体，包含输入结构。成功返回 `200` 和 `valid: true`、`params`、`filter_override_audit`，解析了链时还返回 `chain_resolution`。校验失败与提交返回相同的错误。校验不保存草稿、不占用任务编号，正式提交时会再次校验。已存在的任务或同名目录会返回 `409`。
+- 仅可删除 `completed`、`incomplete`、`failed` 或 `cancelled` 任务。排队或运行中返回 `409`，可先取消并等待任务结束。成功返回 `200` 和 `{"job_id":"example","deleted":true}`。任务不存在或重复删除返回 `404`。清理文件失败时保留记录，可重试。
+- 工作台自行保存和删除尚未提交的本地草稿。删除接口仅处理已提交的服务端任务，不会移除任务目录外的原始输入文件。
 
 ## 2. 提交任务请求体（`POST /api/v1/jobs`）
 

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -164,6 +165,121 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
                 return snap
             time.sleep(0.03)
         self.fail(f"Job {job_id} did not reach terminal state in time")
+
+    def test_validate_matches_submission_without_creating_job(self):
+        jobs = f"{self.base_url}/api/v1/jobs"
+        validate = f"{jobs}/validate"
+        body = {
+            "job_id": "preview",
+            "parental_pdb_base64": base64.b64encode(SAMPLE_PDB.encode()).decode("ascii"),
+            "interface_designs": 2,
+            "threshold_overrides": {"dG": -10.0},
+        }
+        self.assertEqual(_http_json(validate, method="POST", body=body)[0], 401)
+        status, preview = _http_json(validate, method="POST", api_key=self.api_key, body=body)
+        self.assertEqual(status, 200)
+        self.assertIs(preview["valid"], True)
+        self.assertEqual(preview["params"]["interface_designs"], 2)
+        self.assertEqual(preview["params"]["seed"], self.config.JobParameters().seed)
+        self.assertEqual(preview["filter_override_audit"]["applied_overrides"], body["threshold_overrides"])
+        self.assertEqual(self.manager.list_jobs(), [])
+        self.assertFalse((self.dep.output_dir / "preview").exists())
+
+        for invalid in (
+            {"parental_pdb_base64": "!"},
+            {"threshold_overrides": {"PackStat": 0.5}},
+            {"job_id": "."},
+            {"job_id": ".."},
+            {"job_id": "service_state.sqlite3-wal"},
+            {"temperature": None},
+            {"target_chain": ["A"]},
+            {"unknown_field": True},
+        ):
+            with self.subTest(invalid=invalid):
+                bad = {**body, **invalid}
+                check = _http_json(validate, method="POST", api_key=self.api_key, body=bad)
+                self.assertEqual(check[0], 422)
+                self.assertEqual(check, _http_json(jobs, method="POST", api_key=self.api_key, body=bad))
+
+        status, submitted = _http_json(jobs, method="POST", api_key=self.api_key, body=body)
+        self.assertEqual(status, 202)
+        for key in ("params", "filter_override_audit"):
+            self.assertEqual(preview[key], submitted[key])
+        self._wait_terminal("preview")
+
+    def test_delete_only_removes_requested_terminal_job(self):
+        jobs = f"{self.base_url}/api/v1/jobs"
+        b64 = base64.b64encode(SAMPLE_PDB.encode()).decode("ascii")
+        self.behavior_by_job["active"] = "block_for_cancel"
+        for job_id in ("finished", "active"):
+            body = {"job_id": job_id, "parental_pdb_base64": b64}
+            status, _ = _http_json(jobs, method="POST", api_key=self.api_key, body=body)
+            self.assertEqual(status, 202)
+        self.assertEqual(self._wait_terminal("finished")["status"], "completed")
+        self.assertTrue(self.running_started.wait(timeout=3.0))
+        self.assertEqual(_http_json(f"{jobs}/active", method="DELETE", api_key=self.api_key)[0], 409)
+
+        url = f"{jobs}/finished"
+        self.assertEqual(_http_json(url, method="DELETE")[0], 401)
+        self.assertTrue((self.dep.output_dir / "finished" / "effective_config.json").is_file())
+        deleted = _http_json(url, method="DELETE", api_key=self.api_key)
+        self.assertEqual(deleted, (200, {"deleted": True, "job_id": "finished"}))
+        self.assertFalse((self.dep.output_dir / "finished").exists())
+        self.assertIsNone(self.manager.store.get_job("finished"))
+        self.assertEqual(_http_json(url, api_key=self.api_key)[0], 404)
+        self.assertEqual(_http_json(url, method="DELETE", api_key=self.api_key)[0], 404)
+        self.assertTrue((self.dep.output_dir / "active" / "effective_config.json").is_file())
+        self.assertEqual(_http_json(f"{jobs}/active/cancel", method="POST", api_key=self.api_key)[0], 200)
+        self.assertEqual(self._wait_terminal("active")["status"], "cancelled")
+
+    def test_delete_cancelled_queue_entry_then_reuse_id(self):
+        jobs = f"{self.base_url}/api/v1/jobs"
+        body = {"parental_pdb_base64": base64.b64encode(SAMPLE_PDB.encode()).decode("ascii")}
+        self.behavior_by_job["blocker"] = "block_for_cancel"
+        self.manager.submit_job({**body, "job_id": "blocker"})
+        self.assertTrue(self.running_started.wait(timeout=3.0))
+
+        self.manager.submit_job({**body, "job_id": "reuse", "parental_filename": "old.pdb"})
+        url = f"{jobs}/reuse"
+        self.assertEqual(_http_json(url, method="DELETE", api_key=self.api_key)[0], 409)
+        self.assertEqual(self.manager.cancel_job("reuse")["status"], "cancelled")
+        self.assertEqual(_http_json(url, method="DELETE", api_key=self.api_key)[0], 200)
+
+        with patch.object(self.manager, "_executor", wraps=self.manager._executor) as execute:
+            self.manager.submit_job({**body, "job_id": "reuse", "parental_filename": "new.pdb"})
+            self.manager.cancel_job("blocker")
+            self.assertEqual(self._wait_terminal("reuse")["status"], "completed")
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.kwargs["input_pdb"].name, "new.pdb")
+
+    def test_delete_protects_unmanaged_files_and_can_retry_cleanup(self):
+        jobs = f"{self.base_url}/api/v1/jobs"
+        source = self.tmp_path / "source.pdb"
+        source.write_text(SAMPLE_PDB, encoding="utf-8")
+        body = {"parental_pdb_path": str(source), "job_id": "existing"}
+        existing = self.dep.output_dir / "existing"
+        existing.mkdir()
+        for endpoint in (jobs, f"{jobs}/validate"):
+            self.assertEqual(_http_json(endpoint, method="POST", api_key=self.api_key, body=body)[0], 409)
+        self.manager.store.create_job(job_id="mismatch", job_dir=existing, params={})
+        self.manager.store.update_job("mismatch", status="failed", finished=True)
+        self.assertEqual(_http_json(f"{jobs}/mismatch", method="DELETE", api_key=self.api_key)[0], 409)
+        self.assertTrue(existing.is_dir())
+
+        retry_body = {**body, "job_id": "retry"}
+        with patch("carpnn.service.manager.shutil.copy2", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.manager.submit_job(retry_body)
+        self.assertIsNone(self.manager.store.get_job("retry"))
+        self.assertFalse((self.dep.output_dir / "retry").exists())
+        self.manager.submit_job(retry_body)
+        self._wait_terminal("retry")
+        with patch("carpnn.service.manager.shutil.rmtree", side_effect=PermissionError):
+            code, error = _http_json(f"{jobs}/retry", method="DELETE", api_key=self.api_key)
+            self.assertEqual((code, error["error"]["code"]), (500, "JOB_DELETE_FAILED"))
+        self.assertIsNotNone(self.manager.store.get_job("retry"))
+        self.assertEqual(_http_json(f"{jobs}/retry", method="DELETE", api_key=self.api_key)[0], 200)
+        self.assertEqual(source.read_text(encoding="utf-8"), SAMPLE_PDB)
 
     def test_insufficient_diffusion_samples_rejected_before_job_creation(self):
         b64 = base64.b64encode(SAMPLE_PDB.encode("utf-8")).decode("ascii")

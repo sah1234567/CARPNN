@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import io
 import json
@@ -22,6 +23,7 @@ from .store import JobStore
 SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MAX_PDB_BYTES = 25 * 1024 * 1024  # 25 MiB
+TERMINAL_STATES = ("completed", "incomplete", "failed", "cancelled")
 
 JobExecutor = Callable[..., dict[str, Any]]
 
@@ -46,7 +48,7 @@ class JobManager:
         self.store = JobStore(self.deployment.output_dir / "service_state.sqlite3")
         self.store.recover_interrupted_jobs()
         self._executor = executor or pipeline_v2.run_service_job
-        self._queue: queue.Queue[tuple[str, Path, config.JobParameters] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[str, Path, config.JobParameters, threading.Event] | None] = queue.Queue()
         self._cancel_events: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -131,7 +133,24 @@ class JobManager:
             "mandatory_analyses": list(delivery.REQUIRED_MANDATORY_STAGES),
         }
 
+    def _job_dir(self, job_id: str) -> Path:
+        db_name = self.store.db_path.name.casefold()
+        if (
+            not SAFE_JOB_ID_RE.fullmatch(job_id)
+            or job_id.endswith(".")
+            or Path(job_id).is_reserved()
+            or job_id.casefold() in (db_name, db_name + "-wal", db_name + "-shm", db_name + "-journal")
+        ):
+            raise ServiceError(422, "INVALID_JOB_ID", f"Invalid job_id: {job_id!r}")
+        return self.deployment.output_dir.resolve() / job_id
+
+    def validate_job(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self._prepare_job(body, validate_only=True)
+
     def submit_job(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self._prepare_job(body, validate_only=False)
+
+    def _prepare_job(self, body: Mapping[str, Any], *, validate_only: bool) -> dict[str, Any]:
         if not isinstance(body, Mapping):
             raise ServiceError(400, "INVALID_BODY", "Request body must be a JSON object.")
 
@@ -141,10 +160,9 @@ class JobManager:
             job_id = f"carpnn-{stamp}-{secrets.token_hex(3)}"
         else:
             job_id = str(raw_job_id).strip()
-            if not SAFE_JOB_ID_RE.match(job_id):
-                raise ServiceError(422, "INVALID_JOB_ID", f"Invalid job_id: {job_id!r}")
 
-        if self.store.get_job(job_id) is not None:
+        job_dir = self._job_dir(job_id)
+        if self.store.get_job(job_id) is not None or job_dir.exists() or job_dir.is_symlink():
             raise ServiceError(409, "JOB_ALREADY_EXISTS", f"Job already exists: {job_id}")
 
         # Extract structure input
@@ -184,6 +202,9 @@ class JobManager:
         unknown_keys = set(body.keys()) - param_keys - ignored_meta
         if unknown_keys:
             raise ServiceError(422, "UNKNOWN_PARAMETERS", f"Unknown request field(s): {sorted(unknown_keys)}")
+        for key in ("design_chain", "target_chain"):
+            if raw_params.get(key) is not None and not isinstance(raw_params[key], str):
+                raise ServiceError(422, "INVALID_PARAMETERS", f"{key} must be a string.")
 
         # Resolve & validate design_chain / target_chain upfront when target_sequence is supplied
         chain_resolution: dict[str, Any] | None = None
@@ -202,7 +223,7 @@ class JobManager:
                     target_chain=explicit_target,
                     target_sequence=raw_params["target_sequence"],
                 )
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise ServiceError(422, "INVALID_CHAIN_RESOLUTION", str(exc)) from exc
             raw_params["design_chain"] = resolved_design
             raw_params["target_chain"] = resolved_target
@@ -210,34 +231,40 @@ class JobManager:
         try:
             params = config.JobParameters.from_dict(raw_params)
             effective_cfg = config.create_effective_task_config(params, self.deployment, job_id=job_id)
-        except ValueError as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ServiceError(422, "INVALID_PARAMETERS", str(exc)) from exc
 
+        details = {"filter_override_audit": effective_cfg["filter_override_audit"]}
         if chain_resolution is not None:
             effective_cfg["chain_resolution"] = chain_resolution
+            details["chain_resolution"] = chain_resolution
+        if validate_only:
+            return {"valid": True, "params": effective_cfg["job_parameters"], **details}
 
-        job_dir = (self.deployment.output_dir / job_id).resolve()
-        input_dir = job_dir / "input_structure"
-        input_dir.mkdir(parents=True, exist_ok=True)
-        staged_pdb = input_dir / pdb_filename
-        if pdb_bytes is not None:
-            staged_pdb.write_bytes(pdb_bytes)
-        else:
-            assert src_pdb_path is not None
-            shutil.copy2(src_pdb_path, staged_pdb)
+        # Never adopt an existing directory as a deletable job.
+        try:
+            job_dir.mkdir()
+        except FileExistsError as exc:
+            raise ServiceError(409, "JOB_ALREADY_EXISTS", f"Job already exists: {job_id}") from exc
+        with ExitStack() as rollback:
+            rollback.callback(shutil.rmtree, job_dir, ignore_errors=True)
+            input_dir = job_dir / "input_structure"
+            input_dir.mkdir()
+            staged_pdb = input_dir / pdb_filename
+            if pdb_bytes is not None:
+                staged_pdb.write_bytes(pdb_bytes)
+            else:
+                assert src_pdb_path is not None
+                shutil.copy2(src_pdb_path, staged_pdb)
 
-        config.archive_task_config(job_dir, effective_cfg)
-        snapshot = self.store.create_job(job_id=job_id, job_dir=job_dir, params=effective_cfg["job_parameters"])
-        with self._lock:
-            self._cancel_events[job_id] = threading.Event()
-        self._queue.put((job_id, staged_pdb, params))
-        resp = {
-            **snapshot,
-            "filter_override_audit": effective_cfg["filter_override_audit"],
-        }
-        if chain_resolution is not None:
-            resp["chain_resolution"] = chain_resolution
-        return resp
+            config.archive_task_config(job_dir, effective_cfg)
+            cancel_event = threading.Event()
+            with self._lock:
+                snapshot = self.store.create_job(job_id=job_id, job_dir=job_dir, params=effective_cfg["job_parameters"])
+                rollback.pop_all()
+                self._cancel_events[job_id] = cancel_event
+                self._queue.put((job_id, staged_pdb, params, cancel_event))
+        return {**snapshot, **details}
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         job = self.store.get_job(job_id)
@@ -248,14 +275,35 @@ class JobManager:
     def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
         return self.store.list_jobs(limit=limit)
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
-        job = self.get_job(job_id)
-        if job["status"] in ("completed", "incomplete", "failed", "cancelled"):
-            raise ServiceError(409, "INVALID_JOB_STATE", f"Job {job_id} is already in terminal state {job['status']}.")
+    def delete_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
-            ev = self._cancel_events.get(job_id)
-            if ev is not None:
-                ev.set()
+            job = self.get_job(job_id)
+            if job["status"] not in TERMINAL_STATES:
+                raise ServiceError(409, "INVALID_JOB_STATE", "Cancel the job and wait for it to finish before deleting.")
+            job_dir = self._job_dir(job_id)
+            if Path(job["job_dir"]) != job_dir or job_dir.is_symlink() or job_dir.resolve() != job_dir:
+                raise ServiceError(409, "UNSAFE_JOB_DIRECTORY", "Job directory does not match its managed path.")
+            try:
+                if job_dir.exists():
+                    shutil.rmtree(job_dir)
+            except OSError as exc:
+                raise ServiceError(500, "JOB_DELETE_FAILED", "Could not remove job files. Retry deletion.") from exc
+            if not self.store.delete_job(job_id):
+                raise ServiceError(409, "INVALID_JOB_STATE", "Job no longer eligible for deletion.")
+            self._cancel_events.pop(job_id, None)
+            return {"job_id": job_id, "deleted": True}
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._cancel_job_locked(job_id)
+
+    def _cancel_job_locked(self, job_id: str) -> dict[str, Any]:
+        job = self.get_job(job_id)
+        if job["status"] in TERMINAL_STATES:
+            raise ServiceError(409, "INVALID_JOB_STATE", f"Job {job_id} is already in terminal state {job['status']}.")
+        ev = self._cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()
         if job["status"] == "queued":
             job_dir = Path(job["job_dir"])
             delivery.build_interrupted_report(
@@ -276,6 +324,7 @@ class JobManager:
                 finished=True,
             )
             assert updated is not None
+            self._cancel_events.pop(job_id, None)
             return updated
         updated = self.store.update_job(job_id, message="Cancellation requested")
         assert updated is not None
@@ -319,49 +368,33 @@ class JobManager:
             if item is None:
                 self._queue.task_done()
                 return
-            job_id, staged_pdb, params = item
             try:
-                self._run_one(job_id, staged_pdb, params)
+                self._run_one(*item)
             finally:
                 self._queue.task_done()
 
-    def _run_one(self, job_id: str, staged_pdb: Path, params: config.JobParameters) -> None:
-        current = self.store.get_job(job_id)
-        if current is None or current["status"] == "cancelled":
-            return
+    def _run_one(
+        self, job_id: str, staged_pdb: Path, params: config.JobParameters, cancel_event: threading.Event
+    ) -> None:
         with self._lock:
-            cancel_event = self._cancel_events.get(job_id) or threading.Event()
-            self._cancel_events[job_id] = cancel_event
-
-        job_dir = Path(current["job_dir"])
-        if cancel_event.is_set():
-            delivery.build_interrupted_report(
-                job_id=job_id,
-                job_dir=job_dir,
-                failed_stage="queued",
-                reason="Cancelled before execution started",
-                completed_stages=[],
-            )
+            # A cancelled queue entry can outlive deletion and reuse of its job ID.
+            if self._cancel_events.get(job_id) is not cancel_event:
+                return
+            current = self.store.get_job(job_id)
+            if current is None or current["status"] != "queued":
+                return
+            if cancel_event.is_set():
+                self._cancel_job_locked(job_id)
+                return
+            job_dir = Path(current["job_dir"])
             self.store.update_job(
                 job_id,
-                status="cancelled",
-                stage="cancelled",
-                message="Cancelled before execution started",
-                delivery_status=delivery.DELIVERY_INTERRUPTED,
-                delivery_complete=False,
-                error={"code": "JOB_CANCELLED", "message": "Cancelled before execution started"},
-                finished=True,
+                status="running",
+                stage="starting",
+                progress_percent=1,
+                message="Starting CARPNN batch workflow",
+                started=True,
             )
-            return
-
-        self.store.update_job(
-            job_id,
-            status="running",
-            stage="starting",
-            progress_percent=1,
-            message="Starting CARPNN batch workflow",
-            started=True,
-        )
 
         def on_progress(stage: str, pct: int, detail: str) -> None:
             self.store.update_job(job_id, stage=stage, progress_percent=pct, message=detail)
@@ -429,4 +462,5 @@ class JobManager:
             )
         finally:
             with self._lock:
-                self._cancel_events.pop(job_id, None)
+                if self._cancel_events.get(job_id) is cancel_event:
+                    self._cancel_events.pop(job_id, None)

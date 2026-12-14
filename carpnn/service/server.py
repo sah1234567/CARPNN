@@ -118,6 +118,10 @@ class CARPNNRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(202, snapshot)
                 return
 
+            if method == "POST" and path == "/api/v1/jobs/validate":
+                self._send_json(200, self.server.manager.validate_job(self._read_json_body()))
+                return
+
             if path.startswith("/api/v1/jobs/"):
                 remainder = path[len("/api/v1/jobs/") :]
                 parts = remainder.split("/")
@@ -125,6 +129,10 @@ class CARPNNRequestHandler(BaseHTTPRequestHandler):
 
                 if len(parts) == 1 and method == "GET":
                     self._send_json(200, self.server.manager.get_job(job_id))
+                    return
+
+                if len(parts) == 1 and method == "DELETE":
+                    self._send_json(200, self.server.manager.delete_job(job_id))
                     return
 
                 if len(parts) == 2 and parts[1] == "report" and method == "GET":
@@ -152,6 +160,9 @@ class CARPNNRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
 
 
 def create_server(

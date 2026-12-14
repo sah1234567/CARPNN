@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 
 def utc_now() -> str:
@@ -21,12 +22,14 @@ class JobStore:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(str(self.db_path), timeout=30.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -91,8 +94,8 @@ class JobStore:
                 """,
                 (job_id, str(job_dir), json.dumps(dict(params), ensure_ascii=False), now, now),
             )
-            conn.commit()
-        return self.get_job(job_id)  # type: ignore[return-value]
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(row)
 
     def update_job(
         self,
@@ -167,6 +170,14 @@ class JobStore:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return self._row_to_dict(row) if row is not None else None
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE job_id = ? AND status IN ('completed', 'incomplete', 'failed', 'cancelled')",
+                (job_id,),
+            )
+            return cur.rowcount == 1
 
     def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
