@@ -165,6 +165,24 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
             time.sleep(0.03)
         self.fail(f"Job {job_id} did not reach terminal state in time")
 
+    def test_insufficient_diffusion_samples_rejected_before_job_creation(self):
+        b64 = base64.b64encode(SAMPLE_PDB.encode("utf-8")).decode("ascii")
+        for count in range(1, 5):
+            with self.subTest(count=count):
+                job_id = f"too-few-{count}"
+                status, body = _http_json(
+                    f"{self.base_url}/api/v1/jobs",
+                    method="POST",
+                    api_key=self.api_key,
+                    body={"job_id": job_id, "boltz_diffusion_samples": count, "parental_pdb_base64": b64},
+                )
+                self.assertEqual(status, 422)
+                self.assertEqual(body["error"]["code"], "INVALID_PARAMETERS")
+                self.assertIn("boltz_diffusion_samples", body["error"]["message"])
+                self.assertIn("at least 5 diffusion samples", body["error"]["message"])
+                self.assertIsNone(self.manager.store.get_job(job_id))
+                self.assertFalse((self.dep.output_dir / job_id).exists())
+
     def test_auth_health_defaults_and_all_four_delivery_scenarios(self):
         before_sha = self.config.sha256_file(DEFAULT_FILTERS)
         b64 = base64.b64encode(SAMPLE_PDB.encode("utf-8")).decode("ascii")

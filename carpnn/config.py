@@ -364,8 +364,9 @@ class JobParameters:
         if self.min_hamming_distance is not None:
             if isinstance(self.min_hamming_distance, bool) or not isinstance(self.min_hamming_distance, int) or self.min_hamming_distance < 0:
                 raise ValueError("min_hamming_distance must be a non-negative integer or null")
-        if self.boltz_diffusion_samples < 1 or self.boltz_diffusion_samples > 5:
-            raise ValueError("boltz_diffusion_samples must be between 1 and 5")
+        samples = self.boltz_diffusion_samples
+        if isinstance(samples, bool) or not isinstance(samples, int) or not 1 <= samples <= 5:
+            raise ValueError("boltz_diffusion_samples must be an integer between 1 and 5")
         if self.boltz_recycling_steps < 1:
             raise ValueError("boltz_recycling_steps must be >= 1")
         validate_post_filter_thresholds(min_ipsae=self.min_ipsae, max_net_charge=self.max_net_charge)
@@ -448,6 +449,14 @@ def create_effective_task_config(
     params.validate()
     official_defaults, filter_sha256, filter_path = load_official_default_filters(deployment.default_filters_path)
     effective_filters, override_audit = build_effective_filters(official_defaults, params.threshold_overrides)
+    enabled_keys = inspect_filter_schema(effective_filters)["enabled_top_level_keys"]
+    prefixes = (key.partition("_")[0] for key in enabled_keys)
+    required_samples = max((int(p) for p in prefixes if p.isdecimal()), default=1)
+    if params.boltz_diffusion_samples < required_samples:
+        raise ValueError(
+            f"boltz_diffusion_samples={params.boltz_diffusion_samples} is incompatible with "
+            f"the active filters, which require at least {required_samples} diffusion samples"
+        )
     git_info = current_git_version(deployment.repo_root)
 
     return sanitize_for_archive(
