@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """AlphaFold2 single-sequence monomer folding worker powered by ColabDesign + local AF2 weights.
 
-Invoked by `carpnn.monomer` using the BindCraft Python environment (which already
-contains JAX, ColabDesign, and AlphaFold2 weights) without modifying BindCraft.
+Invoked by `carpnn.monomer` using CARPNN's worker environment and local weights.
 Produces one monomer PDB per FASTA record (chain A) and an upstream-compatible
 `AF2_score.csv` with `lDDT` on the 0-100 scale matching `Boltz1_default_filters.json`.
 """

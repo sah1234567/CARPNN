@@ -12,9 +12,8 @@
 INPUT=$1  # Input directory 
 BINDER_CHAIN=${2:-"A"}  # Default to "A" if not provided
 
-## Replace path with BindCraft python
-BINDCRAFT_PYTHON="/data1/lareauc/users/chuh/miniconda3/envs/BindCraft/bin/python"
-CARPNN_DIR="/data1/lareauc/users/chuh/softwares/CARPNN"
+CARPNN_DIR="${CARPNN_DIR:-$(cd "$(dirname "$0")/../.." && pwd -P)}"
+CARPNN_ROSETTA_PYTHON="${CARPNN_ROSETTA_PYTHON:-${CARPNN_DIR}/.local/worker-venv/bin/python}"
 BINDCRAFT_UTIL_SCRIPT="${CARPNN_DIR}/workflows/Boltz/bindcraft_utils.py"
 
 # Check if the optional "-no_relax" flag is present in arguments 3 and beyond
@@ -33,7 +32,7 @@ for SUBDIR in ${INPUT}/*/; do
     #     continue
     # fi
     
-    ${BINDCRAFT_PYTHON} ${BINDCRAFT_UTIL_SCRIPT} \
+    "${CARPNN_ROSETTA_PYTHON}" "${BINDCRAFT_UTIL_SCRIPT}" \
      -pdbdir ${SUBDIR} \
      -binder_chain ${BINDER_CHAIN} \
      -out ${SUBDIR}/binding_interface.tsv \

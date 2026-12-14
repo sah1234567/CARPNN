@@ -25,8 +25,9 @@ class LegacyWorkflowsTest(unittest.TestCase):
             carpnn_python="/env/carpnn/bin/python",
             boltz_path="/env/Boltz-2/.venv/bin/boltz",
             boltz_cache=Path("/env/Boltz-2/.boltz-cache"),
-            bindcraft_dir=Path("/env/BindCraft"),
-            bindcraft_python="/env/BindCraft/.venv/bin/python",
+            rosetta_python="/env/carpnn/worker-venv/bin/python",
+            dalphaball_path=Path("/env/carpnn/bin/DAlphaBall.gcc"),
+            dssp_path=Path("/env/carpnn/bin/dssp"),
             rfdaa_af2_python="/env/mlfold/bin/python",
             rfdaa_af2_py=ROOT / "public" / "heme_binder_diffusion" / "scripts" / "af2" / "af2.py",
         )
@@ -95,6 +96,9 @@ class LegacyWorkflowsTest(unittest.TestCase):
             self.assertIn("ipsae_modified.py", self.recorded[0][0][1])
             self.assertIn("calculate_pae.py", self.recorded[1][0][1])
             self.assertIn("bindcraft_utils.py", self.recorded[2][0][1])
+            self.assertEqual(self.recorded[2][0][0], self.cfg.rosetta_python)
+            self.assertEqual(self.recorded[2][2]["CARPNN_DALPHABALL_PATH"], str(self.cfg.dalphaball_path))
+            self.assertEqual(self.recorded[2][2]["CARPNN_DSSP_PATH"], str(self.cfg.dssp_path))
             self.assertIn("-no_relax", self.recorded[2][0])
             self.assertIn("--compute_monomer_rmsd", self.recorded[3][0])
             self.assertEqual(agg_res[0][0], "chunk_1")

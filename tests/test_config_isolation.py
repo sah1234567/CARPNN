@@ -23,6 +23,48 @@ class ConfigIsolationAndOverridesTest(unittest.TestCase):
 
         self.config = config
 
+    def test_worker_paths_ignore_sibling_install_and_unscoped_environment(self):
+        from carpnn.legacy.runtime import LegacyRuntimeConfig
+
+        old = str(ROOT.parent / "BindCraft")
+        env = dict.fromkeys(("BINDCRAFT_DIR", "BINDCRAFT_PYTHON", "DALPHABALL_PATH", "DSSP_PATH"), old)
+        tools = self.config.ToolPaths.resolve(ROOT, {"bindcraft_dir": old, "bindcraft_python": old}, env)
+        local = ROOT / ".local"
+        self.assertEqual(Path(tools.af2_python), local / "worker-venv" / "bin" / "python")
+        self.assertEqual(tools.rosetta_python, tools.af2_python)
+        self.assertEqual(Path(tools.af2_params_dir), local / "params")
+        self.assertEqual(Path(tools.dalphaball_path), local / "bin" / "DAlphaBall.gcc")
+        self.assertEqual(Path(tools.dssp_path), local / "bin" / "dssp")
+        legacy = LegacyRuntimeConfig.from_env(env, ROOT)
+        self.assertEqual(legacy.rosetta_python, tools.rosetta_python)
+        self.assertEqual(str(legacy.dalphaball_path), tools.dalphaball_path)
+        self.assertEqual(str(legacy.dssp_path), tools.dssp_path)
+        self.assertNotIn("BINDCRAFT_DIR", legacy.child_env())
+
+    def test_worker_overrides_reach_their_own_process(self):
+        from unittest.mock import Mock
+        from carpnn import monomer, pipeline_v2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = {key: str(root / key) for key in (
+                "af2_python", "rosetta_python", "af2_params_dir", "dalphaball_path", "dssp_path"
+            )}
+            cfg = root / "test.json"
+            cfg.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+            override = str(root / "private-python")
+            dep = self.config.DeploymentConfig.load(cfg, repo_root=ROOT, env={"CARPNN_AF2_PYTHON": override})
+            legacy = pipeline_v2._legacy_cfg_from_deployment(dep)
+            self.assertEqual(legacy.rosetta_python, tools["rosetta_python"])
+            self.assertEqual(legacy.child_env()["CARPNN_DALPHABALL_PATH"], tools["dalphaball_path"])
+            self.assertEqual(legacy.child_env()["CARPNN_DSSP_PATH"], tools["dssp_path"])
+            runner = Mock(side_effect=InterruptedError)
+            with self.assertRaises(InterruptedError):
+                monomer.run_mandatory_monomer_analysis([("stub", "X")], root, dep, runner=runner)
+            cmd = runner.call_args.args[0]
+            self.assertEqual(cmd[0], override)
+            self.assertEqual(cmd[cmd.index("--af_params_dir") + 1], tools["af2_params_dir"])
+
     def test_default_filter_file_stays_readonly_and_isolated_between_tasks(self):
         before_sha = self.config.sha256_file(DEFAULT_FILTERS)
         with tempfile.TemporaryDirectory() as tmp:

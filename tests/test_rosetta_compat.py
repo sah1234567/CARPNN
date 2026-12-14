@@ -13,7 +13,9 @@ class BindCraftUtilsCompatTest(unittest.TestCase):
         src = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("/data1/lareauc/users/chuh/softwares/BindCraft", src)
         self.assertIn("DockingPartners", src)
-        self.assertIn("BINDCRAFT_DIR", src)
+        self.assertNotIn("BINDCRAFT_DIR", src)
+        self.assertIn("CARPNN_DALPHABALL_PATH", src)
+        self.assertIn("CARPNN_DSSP_PATH", src)
         self.assertIn("-dalphaball", src)
         self.assertIn("-dssp", src)
 

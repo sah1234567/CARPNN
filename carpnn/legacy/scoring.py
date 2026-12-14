@@ -114,14 +114,14 @@ def run_rosetta(
 ) -> list[CommandResult]:
     """Equivalent to workflows/Boltz/08_run_rosetta.sh."""
     cfg = config or LegacyRuntimeConfig.from_env()
-    if not cfg.bindcraft_python:
-        raise ValueError("BINDCRAFT_PYTHON must be configured to run Rosetta scoring.")
+    if not cfg.rosetta_python:
+        raise ValueError("CARPNN_ROSETTA_PYTHON must be configured to run Rosetta scoring.")
     script = cfg.script_path("workflows", "Boltz", "bindcraft_utils.py")
     pred_root = Path(pred_dir)
     results: list[CommandResult] = []
     for sub_dir in sorted(p for p in pred_root.iterdir() if p.is_dir()):
         cmd = [
-            str(cfg.bindcraft_python),
+            str(cfg.rosetta_python),
             str(script),
             "-pdbdir",
             str(sub_dir),

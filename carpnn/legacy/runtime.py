@@ -59,8 +59,9 @@ class LegacyRuntimeConfig:
     solublempnn_checkpoint: Path | None = None
     boltz_path: str = "boltz"
     boltz_cache: Path | None = None
-    bindcraft_dir: Path | None = None
-    bindcraft_python: str | None = None
+    rosetta_python: str | None = None
+    dalphaball_path: Path | None = None
+    dssp_path: Path | None = None
     rfdaa_af2_python: str | None = None
     rfdaa_af2_py: Path | None = None
     colabfold_sif_path: str = "/data1/lareauc/shared_resources/colabfold_sif/colabfold_1.5.5-cuda12.2.2.sif"
@@ -84,7 +85,7 @@ class LegacyRuntimeConfig:
         ligandmpnn_dir = _path_or_default("LIGANDMPNN_DIR", install_root / "LigandMPNN")
         solublempnn_dir = _path_or_default("SOLUBLEMPNN_DIR", install_root / "SolubleMPNN")
         boltz_dir = _path_or_default("BOLTZ_DIR", install_root / "Boltz-2")
-        bindcraft_dir = _path_or_default("BINDCRAFT_DIR", install_root / "BindCraft")
+        local = root / ".local"
 
         default_carpnn_py = root / ".venv" / "bin" / "python"
         carpnn_python = source.get("CARPNN_PYTHON") or (
@@ -94,7 +95,7 @@ class LegacyRuntimeConfig:
         checkpoint = _path_or_default("CHECKPOINT_PATH", solublempnn_dir / "solublempnn_v_48_020.pt")
         boltz_path = source.get("BOLTZ_PATH") or str(boltz_dir / ".venv" / "bin" / "boltz")
         boltz_cache = _path_or_default("BOLTZ_CACHE", boltz_dir / ".boltz-cache")
-        bindcraft_python = source.get("BINDCRAFT_PYTHON") or str(bindcraft_dir / ".venv" / "bin" / "python")
+        rosetta_python = source.get("CARPNN_ROSETTA_PYTHON") or str(local / "worker-venv" / "bin" / "python")
         rfdaa_af2_python = source.get("RFDAA_AF2_PYTHON")
         rfdaa_af2_py = _path_or_default(
             "RFDAA_AF2_PY",
@@ -109,8 +110,9 @@ class LegacyRuntimeConfig:
             solublempnn_checkpoint=checkpoint,
             boltz_path=boltz_path,
             boltz_cache=boltz_cache,
-            bindcraft_dir=bindcraft_dir,
-            bindcraft_python=bindcraft_python,
+            rosetta_python=rosetta_python,
+            dalphaball_path=_path_or_default("CARPNN_DALPHABALL_PATH", local / "bin" / "DAlphaBall.gcc"),
+            dssp_path=_path_or_default("CARPNN_DSSP_PATH", local / "bin" / "dssp"),
             rfdaa_af2_python=rfdaa_af2_python,
             rfdaa_af2_py=rfdaa_af2_py,
             colabfold_sif_path=source.get(
@@ -132,8 +134,10 @@ class LegacyRuntimeConfig:
             "CARPNN_DIR": str(self.carpnn_dir),
             "CARPNN_PYTHON": str(self.carpnn_python),
         }
-        if self.bindcraft_dir is not None:
-            env["BINDCRAFT_DIR"] = str(self.bindcraft_dir)
+        if self.dalphaball_path is not None:
+            env["CARPNN_DALPHABALL_PATH"] = str(self.dalphaball_path)
+        if self.dssp_path is not None:
+            env["CARPNN_DSSP_PATH"] = str(self.dssp_path)
         if self.boltz_cache is not None:
             env["BOLTZ_CACHE"] = str(self.boltz_cache)
         if self.gpu_id is not None:

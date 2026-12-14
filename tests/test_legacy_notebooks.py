@@ -133,7 +133,6 @@ class LegacyNotebooksEquivalenceTest(unittest.TestCase):
             carpnn_dir=ROOT,
             carpnn_python="/env/python",
             boltz_path="/env/boltz",
-            bindcraft_python="/env/bc_python",
         )
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

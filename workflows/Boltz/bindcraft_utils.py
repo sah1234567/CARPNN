@@ -744,10 +744,9 @@ def interface_score_dataframe(pdbdir,binder_chain="A",relaxed_pdbdir=None,no_rel
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
-    local_bindcraft = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "BindCraft")
-    bindcraft_functions = os.path.join(os.environ.get("BINDCRAFT_DIR", local_bindcraft), "functions")
-    default_dalphaball = os.environ.get("DALPHABALL_PATH", os.path.join(bindcraft_functions, "DAlphaBall.gcc"))
-    default_dssp = os.environ.get("DSSP_PATH", os.path.join(bindcraft_functions, "dssp"))
+    local_bin = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".local", "bin"))
+    default_dalphaball = os.environ.get("CARPNN_DALPHABALL_PATH", os.path.join(local_bin, "DAlphaBall.gcc"))
+    default_dssp = os.environ.get("CARPNN_DSSP_PATH", os.path.join(local_bin, "dssp"))
 
     # I/O Arguments
     parser.add_argument("-pdbdir", type=str,required=True,help='The directory containing the pdbs to be scored')

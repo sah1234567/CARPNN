@@ -59,7 +59,7 @@ def run_mandatory_monomer_analysis(
         env["CUDA_VISIBLE_DEVICES"] = str(deployment.gpu_id)
 
     cmd = [
-        str(deployment.tools.bindcraft_python),
+        str(deployment.tools.af2_python),
         str(worker_script),
         "--fasta",
         str(fasta_path),

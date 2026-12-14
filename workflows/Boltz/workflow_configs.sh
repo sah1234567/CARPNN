@@ -16,13 +16,12 @@ BOLTZ_RUN_SCRIPT="/data1/lareauc/users/chuh/softwares/binder_scripts/pipeline_mo
 PYTHON_PATH="/data1/lareauc/users/chuh/miniconda3/envs/pdtk_general/bin/python" # Any python with numpy will do
 IPSAE_SCIRPT_PATH="/data1/lareauc/users/chuh/softwares/IPSAE/ipsae_modified.py"
 
-BINDCRAFT_PYTHON="/data1/lareauc/users/chuh/miniconda3/envs/BindCraft/bin/python"
 PAE_UTIL_SCRIPT="/data1/lareauc/users/chuh/softwares/binder_scripts/pipeline_module/Boltz1/calculate_pae.py"
 
 PAE_SCRIPT="/data1/lareauc/users/chuh/softwares/binder_scripts/pipeline_module/Boltz1/07_run_pae.sh"
 
-BINDCRAFT_PYTHON="/data1/lareauc/users/chuh/miniconda3/envs/BindCraft/bin/python"
-BINDCRAFT_UTIL_SCRIPT="/data1/lareauc/users/chuh/softwares/binder_scripts/scoring_module/bindcraft_utils.py"
+CARPNN_DIR="${CARPNN_DIR:-$(cd "$(dirname "${BASH_SOURCE:-$0}")/../.." && pwd -P)}"
+CARPNN_ROSETTA_PYTHON="${CARPNN_ROSETTA_PYTHON:-${CARPNN_DIR}/.local/worker-venv/bin/python}"
+BINDCRAFT_UTIL_SCRIPT="${CARPNN_DIR}/workflows/Boltz/bindcraft_utils.py"
 
-BINDCRAFT_PYTHON="/data1/lareauc/users/chuh/miniconda3/envs/BindCraft/bin/python"
 RMSD_UTIL_SCRIPT="/data1/lareauc/users/chuh/softwares/binder_scripts/pipeline_module/Boltz1/calculate_rmsd.py"

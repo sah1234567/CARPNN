@@ -276,8 +276,9 @@ def _legacy_cfg_from_deployment(deployment: config.DeploymentConfig) -> LegacyRu
         solublempnn_checkpoint=Path(deployment.tools.solublempnn_checkpoint),
         boltz_path=deployment.tools.boltz_path,
         boltz_cache=Path(deployment.tools.boltz_cache),
-        bindcraft_dir=Path(deployment.tools.bindcraft_dir),
-        bindcraft_python=deployment.tools.bindcraft_python,
+        rosetta_python=deployment.tools.rosetta_python,
+        dalphaball_path=Path(deployment.tools.dalphaball_path),
+        dssp_path=Path(deployment.tools.dssp_path),
         gpu_id=deployment.gpu_id,
     )
 

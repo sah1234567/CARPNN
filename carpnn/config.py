@@ -104,8 +104,8 @@ class ToolPaths:
     solublempnn_checkpoint: str
     boltz_path: str
     boltz_cache: str
-    bindcraft_dir: str
-    bindcraft_python: str
+    af2_python: str
+    rosetta_python: str
     af2_params_dir: str
     dalphaball_path: str
     dssp_path: str
@@ -140,15 +140,15 @@ class ToolPaths:
         boltz_dir = source.get("BOLTZ_DIR") or str(install_root / "Boltz-2")
         boltz_path = _pick("boltz_path", "BOLTZ_PATH", Path(boltz_dir) / ".venv" / "bin" / "boltz")
         boltz_cache = _pick("boltz_cache", "BOLTZ_CACHE", Path(boltz_dir) / ".boltz-cache")
-        bindcraft_dir = _pick("bindcraft_dir", "BINDCRAFT_DIR", install_root / "BindCraft")
-        bindcraft_py = _pick(
-            "bindcraft_python", "BINDCRAFT_PYTHON", Path(bindcraft_dir) / ".venv" / "bin" / "python"
-        )
-        af2_params_dir = _pick("af2_params_dir", "CARPNN_AF2_PARAMS_DIR", Path(bindcraft_dir) / "params")
+        local = repo_root / ".local"
+        worker_python = local / "worker-venv" / "bin" / "python"
+        af2_python = _pick("af2_python", "CARPNN_AF2_PYTHON", worker_python)
+        rosetta_python = _pick("rosetta_python", "CARPNN_ROSETTA_PYTHON", worker_python)
+        af2_params_dir = _pick("af2_params_dir", "CARPNN_AF2_PARAMS_DIR", local / "params")
         dalphaball_path = _pick(
-            "dalphaball_path", "DALPHABALL_PATH", Path(bindcraft_dir) / "functions" / "DAlphaBall.gcc"
+            "dalphaball_path", "CARPNN_DALPHABALL_PATH", local / "bin" / "DAlphaBall.gcc"
         )
-        dssp_path = _pick("dssp_path", "DSSP_PATH", Path(bindcraft_dir) / "functions" / "dssp")
+        dssp_path = _pick("dssp_path", "CARPNN_DSSP_PATH", local / "bin" / "dssp")
 
         return cls(
             carpnn_python=carpnn_py,
@@ -157,8 +157,8 @@ class ToolPaths:
             solublempnn_checkpoint=checkpoint,
             boltz_path=boltz_path,
             boltz_cache=boltz_cache,
-            bindcraft_dir=bindcraft_dir,
-            bindcraft_python=bindcraft_py,
+            af2_python=af2_python,
+            rosetta_python=rosetta_python,
             af2_params_dir=af2_params_dir,
             dalphaball_path=dalphaball_path,
             dssp_path=dssp_path,
