@@ -16,12 +16,12 @@ class MigrationManifestTest(unittest.TestCase):
         sh_files = sorted(
             p.relative_to(ROOT).as_posix()
             for p in (ROOT / "workflows").rglob("*.sh")
-            if "examples" not in p.parts and ".venv" not in p.parts
+            if "examples" not in p.parts and ".venv" not in p.parts and ".local" not in p.parts
         )
         nb_files = sorted(
             p.relative_to(ROOT).as_posix()
             for p in ROOT.rglob("*.ipynb")
-            if "examples" not in p.parts and ".venv" not in p.parts
+            if "examples" not in p.parts and ".venv" not in p.parts and ".local" not in p.parts
         )
         self.assertEqual(len(sh_files), 28)
         self.assertEqual(len(nb_files), 2)
