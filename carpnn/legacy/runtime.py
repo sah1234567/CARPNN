@@ -47,13 +47,14 @@ def _stop_command(proc: subprocess.Popen[str]) -> None:
 
     # The group leader can exit before its children. Check the whole private group.
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            proc.poll()
-            os.killpg(proc.pid, 0)
-            time.sleep(0.05)
-        os.killpg(proc.pid, signal.SIGKILL)
+        # Even SIGKILL is asynchronous. Allow descendants to release their resources.
+        for sig, timeout in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
+            os.killpg(proc.pid, sig)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
     except ProcessLookupError:
         pass
 
