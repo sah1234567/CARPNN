@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import io
 import json
 import math
@@ -22,11 +23,7 @@ import pandas as pd
 from . import config, delivery, metrics, monomer, msa
 from .legacy import mpnn as legacy_mpnn
 from .legacy import scoring as legacy_scoring
-from .legacy.runtime import CommandRunner, LegacyRuntimeConfig, default_command_runner
-
-
-class JobCancelledError(RuntimeError):
-    """Raised when a running job is cooperatively cancelled."""
+from .legacy.runtime import CommandRunner, JobCancelledError, LegacyRuntimeConfig, default_command_runner
 
 
 ProgressCallback = Callable[[str, int, str], None]
@@ -315,6 +312,8 @@ def run_service_job(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run a full Phase 2 CARPNN batch job and return the verified batch delivery report."""
+    if cancel_event is not None and runner is default_command_runner:
+        runner = partial(default_command_runner, cancel_event=cancel_event)
     params.validate()
     work_dir = Path(job_dir) if job_dir is not None else (deployment.output_dir / job_id)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -706,6 +705,7 @@ def run_service_job(
             monomer_evidence=monomer_evidence,
             sequence_summary=sequence_summary,
         )
+        _check_cancel(current_stage)
         _progress(
             "completed",
             100,

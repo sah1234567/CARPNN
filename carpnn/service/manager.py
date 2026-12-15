@@ -340,7 +340,7 @@ class JobManager:
             )
         job_dir = Path(job["job_dir"])
         batch_report = job_dir / "delivery" / "batch_report.json"
-        if batch_report.is_file():
+        if job["status"] in ("completed", "incomplete") and batch_report.is_file():
             return json.loads(batch_report.read_text(encoding="utf-8"))
         interrupted_report = job_dir / "interrupted_report.json"
         if interrupted_report.is_file():
@@ -358,6 +358,8 @@ class JobManager:
             candidate.relative_to(job_root)
         except ValueError as exc:
             raise ServiceError(403, "ARTIFACT_OUT_OF_SCOPE", "Artifact path escapes job directory.") from exc
+        if job["status"] not in ("completed", "incomplete") and candidate == job_root / "delivery" / "batch_report.json":
+            raise ServiceError(409, "REPORT_NOT_PUBLISHED", "No batch report was published for this job.")
         if not candidate.is_file():
             raise ServiceError(404, "ARTIFACT_NOT_FOUND", f"Artifact not found: {clean_rel}")
         return candidate
@@ -397,8 +399,13 @@ class JobManager:
             )
 
         def on_progress(stage: str, pct: int, detail: str) -> None:
-            self.store.update_job(job_id, stage=stage, progress_percent=pct, message=detail)
+            with self._lock:
+                if not cancel_event.is_set():
+                    self.store.update_job(job_id, stage=stage, progress_percent=pct, message=detail)
 
+        report: dict[str, Any] = {}
+        outcome: dict[str, Any] | None = None
+        cancel_reason = "Job cancelled by caller"
         try:
             report = self._executor(
                 job_id=job_id,
@@ -412,19 +419,16 @@ class JobManager:
             d_status = str(report.get("delivery_status", delivery.DELIVERY_INCOMPLETE))
             d_complete = bool(report.get("delivery_complete", False))
             if d_complete:
-                self.store.update_job(
-                    job_id,
+                outcome = dict(
                     status="completed",
                     stage="completed",
                     progress_percent=100,
                     message=f"Completed ({d_status}, selected={report.get('summary', {}).get('selected_count', 0)})",
                     delivery_status=d_status,
                     delivery_complete=True,
-                    finished=True,
                 )
             else:
-                self.store.update_job(
-                    job_id,
+                outcome = dict(
                     status="incomplete",
                     stage="batch_delivery",
                     progress_percent=100,
@@ -436,31 +440,44 @@ class JobManager:
                         "message": "Batch delivery failed completeness verification",
                         "missing_items": report.get("missing_items", []),
                     },
-                    finished=True,
                 )
         except pipeline_v2.JobCancelledError as exc:
-            self.store.update_job(
-                job_id,
-                status="cancelled",
-                stage="cancelled",
-                message=str(exc),
-                delivery_status=delivery.DELIVERY_INTERRUPTED,
-                delivery_complete=False,
-                error={"code": "JOB_CANCELLED", "message": str(exc)},
-                finished=True,
-            )
+            cancel_reason = str(exc)
         except Exception as exc:
-            self.store.update_job(
-                job_id,
+            outcome = dict(
                 status="failed",
                 stage="failed",
                 message=f"{type(exc).__name__}: {exc}",
                 delivery_status=delivery.DELIVERY_INTERRUPTED,
                 delivery_complete=False,
                 error={"code": type(exc).__name__, "message": str(exc)},
-                finished=True,
             )
-        finally:
-            with self._lock:
-                if self._cancel_events.get(job_id) is cancel_event:
-                    self._cancel_events.pop(job_id, None)
+
+        # Serialize final publication with cancel_job, including cancellation during packaging.
+        with self._lock:
+            if outcome is None or cancel_event.is_set():
+                if not (job_dir / "interrupted_report.json").is_file():
+                    try:
+                        with (job_dir / "job.log").open("a", encoding="utf-8") as log:
+                            log.write(f"[INTERRUPTED] {cancel_reason}\n")
+                        delivery.build_interrupted_report(
+                            job_id=job_id,
+                            job_dir=job_dir,
+                            failed_stage=self.get_job(job_id)["stage"],
+                            reason=cancel_reason,
+                            log_path=str(job_dir / "job.log"),
+                            effective_config=report,
+                            completed_stages=report.get("mandatory_analysis_evidence", {}).get("completed_stages", []),
+                        )
+                    except OSError as exc:
+                        cancel_reason += f" (could not write interruption report: {exc})"
+                outcome = dict(
+                    status="cancelled",
+                    stage="cancelled",
+                    message=cancel_reason,
+                    delivery_status=delivery.DELIVERY_INTERRUPTED,
+                    delivery_complete=False,
+                    error={"code": "JOB_CANCELLED", "message": cancel_reason},
+                )
+            self.store.update_job(job_id, **outcome, finished=True)
+            self._cancel_events.pop(job_id, None)

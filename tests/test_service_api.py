@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -132,7 +133,7 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
                 ]
             )
             sel = df if passed else df.iloc[0:0]
-            return self.delivery.build_batch_delivery(
+            report = self.delivery.build_batch_delivery(
                 job_id=job_id,
                 job_dir=job_dir,
                 all_candidates_df=df,
@@ -141,6 +142,13 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
                 effective_config=eff,
                 monomer_evidence={"completed": True, "candidates_covered": 1},
             )
+            if mode == "pause_after_report":
+                self.running_started.set()
+                if not self.cancel_gate.wait(timeout=5.0):
+                    raise TimeoutError("Timed out waiting to return the batch report")
+                if on_progress:
+                    on_progress("completed", 100, "mock completed")
+            return report
 
         self.server, self.manager = self.create_server(
             self.dep, host="127.0.0.1", port=0, executor=mock_executor
@@ -231,6 +239,64 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
         self.assertTrue((self.dep.output_dir / "active" / "effective_config.json").is_file())
         self.assertEqual(_http_json(f"{jobs}/active/cancel", method="POST", api_key=self.api_key)[0], 200)
         self.assertEqual(self._wait_terminal("active")["status"], "cancelled")
+
+    def test_http_cancel_stops_running_command_and_preserves_log(self):
+        job_id = "stop-command"
+        jobs = f"{self.base_url}/api/v1/jobs"
+        body = {"job_id": job_id, "parental_pdb_base64": base64.b64encode(SAMPLE_PDB.encode()).decode("ascii")}
+        marker = self.tmp_path / "started"
+
+        def run_sleeper(*args, runner, **kwargs):
+            script = "from pathlib import Path; import time; Path('started').touch(); time.sleep(20)"
+            return runner([sys.executable, "-c", script], self.tmp_path, None)
+
+        with patch.object(self.manager, "_executor", self.pipeline_v2.run_service_job), patch.object(
+            self.pipeline_v2.legacy_mpnn, "extract_interface_residues", run_sleeper
+        ):
+            self.assertEqual(_http_json(jobs, method="POST", api_key=self.api_key, body=body)[0], 202)
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            url = f"{jobs}/{job_id}"
+            self.assertEqual(_http_json(f"{url}/cancel", method="POST", api_key=self.api_key)[0], 200)
+            snap = self._wait_terminal(job_id, timeout=8)
+            self.assertEqual((snap["status"], snap["delivery_status"]), ("cancelled", "interrupted"))
+            status, report = _http_json(f"{url}/report", api_key=self.api_key)
+            self.assertEqual(status, 200)
+            self.assertFalse(report["final_report"])
+            status, log = _http_raw(f"{url}/artifacts/job.log", api_key=self.api_key)
+            self.assertEqual(status, 200)
+            self.assertIn(b"[INTERRUPTED]", log)
+
+    def test_cancel_after_report_written_before_executor_returns(self):
+        jobs = f"{self.base_url}/api/v1/jobs"
+        job_id = "late-cancel"
+        url = f"{jobs}/{job_id}"
+        self.behavior_by_job[job_id] = "pause_after_report"
+        body = {"job_id": job_id, "parental_pdb_base64": base64.b64encode(SAMPLE_PDB.encode()).decode("ascii")}
+        try:
+            self.assertEqual(_http_json(jobs, method="POST", api_key=self.api_key, body=body)[0], 202)
+            self.assertTrue(self.running_started.wait(timeout=3.0))
+            batch = self.dep.output_dir / job_id / "delivery" / "batch_report.json"
+            self.assertTrue(json.loads(batch.read_text(encoding="utf-8"))["final_report"])
+            self.assertEqual(_http_json(f"{url}/cancel", method="POST", api_key=self.api_key)[0], 200)
+        finally:
+            self.cancel_gate.set()
+
+        snap = self._wait_terminal(job_id)
+        self.assertEqual(snap["status"], "cancelled")
+        self.assertEqual(snap["delivery_status"], "interrupted")
+        self.assertFalse(snap["delivery_complete"])
+        status, report = _http_json(f"{url}/report", api_key=self.api_key)
+        self.assertEqual(status, 200)
+        self.assertEqual(report["delivery_status"], "interrupted")
+        self.assertFalse(report["final_report"])
+        status, _ = _http_raw(f"{url}/artifacts/delivery/batch_report.json", api_key=self.api_key)
+        self.assertIn(status, (403, 404, 409))
+        status, log = _http_raw(f"{url}/artifacts/job.log", api_key=self.api_key)
+        self.assertEqual(status, 200)
+        self.assertIn(b"[INTERRUPTED]", log)
 
     def test_delete_cancelled_queue_entry_then_reuse_id(self):
         jobs = f"{self.base_url}/api/v1/jobs"
@@ -339,6 +405,8 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
         self.assertEqual(snap["status"], "completed")
         self.assertEqual(snap["delivery_status"], "completed_with_hits")
         self.assertTrue(snap["delivery_complete"])
+        st_can, _ = _http_json(f"{self.base_url}/api/v1/jobs/sim-hit/cancel", method="POST", api_key=self.api_key)
+        self.assertEqual(st_can, 409)
 
         st_rep, rep = _http_json(f"{self.base_url}/api/v1/jobs/sim-hit/report", api_key=self.api_key)
         self.assertEqual(st_rep, 200)

@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
+import time
 from typing import Callable, Mapping, Sequence
 
 
@@ -24,14 +27,65 @@ class CommandResult:
 CommandRunner = Callable[[Sequence[str], Path | None, Mapping[str, str] | None], CommandResult]
 
 
+class JobCancelledError(RuntimeError):
+    """The caller requested cancellation of this job."""
+
+
+def _stop_command(proc: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        if proc.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True, timeout=5, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None:
+                proc.kill()
+        return
+
+    # The group leader can exit before its children. Check the whole private group.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def default_command_runner(
     cmd: Sequence[str],
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> CommandResult:
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    if cancel_event is not None:
+        if cancel_event.is_set():
+            raise JobCancelledError("Job cancelled before starting external command")
+        with subprocess.Popen(
+            list(cmd), cwd=cwd, env=merged_env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix",
+        ) as proc:
+            while not cancel_event.is_set():
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args, stdout, stderr)
+                return CommandResult(tuple(map(str, cmd)), proc.returncode, stdout, stderr)
+            _stop_command(proc)
+            raise JobCancelledError("Job cancelled during external command")
+
     completed = subprocess.run(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
