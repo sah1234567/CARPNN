@@ -365,6 +365,17 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
                 self.assertIsNone(self.manager.store.get_job(job_id))
                 self.assertFalse((self.dep.output_dir / job_id).exists())
 
+    def test_defaults_expose_temperature_without_creating_jobs(self):
+        url = f"{self.base_url}/api/v1"
+        status, defaults = _http_json(f"{url}/defaults", api_key=self.api_key)
+        self.assertEqual(status, 200)
+        params = defaults["default_job_parameters"]
+        self.assertEqual(params["temperature"], self.config.JobParameters().temperature)
+        self.assertNotIn("sampling_temp", params)
+        status, result = _http_json(f"{url}/jobs", api_key=self.api_key)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["jobs"], [])
+
     def test_auth_health_defaults_and_all_four_delivery_scenarios(self):
         before_sha = self.config.sha256_file(DEFAULT_FILTERS)
         b64 = base64.b64encode(SAMPLE_PDB.encode("utf-8")).decode("ascii")

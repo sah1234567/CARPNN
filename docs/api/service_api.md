@@ -19,6 +19,10 @@
 | `POST /api/v1/jobs/{job_id}/cancel` | 取消排队中或运行中的任务，产出 `interrupted` 非最终记录并保留日志 |
 | `DELETE /api/v1/jobs/{job_id}` | 永久删除已结束任务的服务端记录和任务目录（含输入副本、配置、日志与结果） |
 
+### 默认值展示
+
+工作台从 `GET /api/v1/defaults` 的 `default_job_parameters.temperature` 读取采样温度。该值表示服务默认配置，不能用来推断某次历史任务的实际设置。若服务未返回此字段，页面显示「未提供默认值」。
+
 ### 校验参数、停止与删除任务
 
 - 校验使用第 2 节的完整请求体，包含输入结构。成功返回 `200` 和 `valid: true`、`params`、`filter_override_audit`，解析了链时还返回 `chain_resolution`。校验失败与提交返回相同的错误。校验不保存草稿、不占用任务编号，正式提交时会再次校验。已存在的任务或同名目录会返回 `409`。

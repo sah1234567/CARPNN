@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import datetime, timezone
 import io
 import json
@@ -114,7 +115,7 @@ class JobManager:
     def defaults_payload(self) -> dict[str, Any]:
         official, digest, path = config.load_official_default_filters(self.deployment.default_filters_path)
         schema = metrics.inspect_filter_schema(official)
-        default_params = config.JobParameters()
+        default_params = config.JobParameters.from_dict({})
         return {
             "version": config.current_git_version(self.deployment.repo_root),
             "official_filter_source": {
@@ -124,7 +125,7 @@ class JobManager:
             },
             "filter_schema": schema,
             "official_default_filters": official,
-            "default_job_parameters": config.JobParameters.from_dict(default_params.__dict__).__dict__,
+            "default_job_parameters": asdict(default_params),
             "override_semantics": (
                 "Omitted threshold fields retain official defaults verbatim. "
                 "When a user explicitly passes a threshold for an official default-enabled metric, "
