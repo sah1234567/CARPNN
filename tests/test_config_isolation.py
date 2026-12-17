@@ -94,6 +94,8 @@ class ConfigIsolationAndOverridesTest(unittest.TestCase):
                 }
             )
             params_b = self.config.JobParameters.from_dict({})
+            self.assertEqual(params_b.min_hamming_distance, 0)
+            self.assertEqual(self.config.JobParameters.from_dict({"min_hamming_distance": None}).min_hamming_distance, 0)
 
             eff_a = self.config.create_effective_task_config(params_a, dep, job_id="job-a")
             eff_b = self.config.create_effective_task_config(params_b, dep, job_id="job-b")

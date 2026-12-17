@@ -371,6 +371,7 @@ class ServiceAPISimulatedCallerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         params = defaults["default_job_parameters"]
         self.assertEqual(params["temperature"], self.config.JobParameters().temperature)
+        self.assertEqual(params["min_hamming_distance"], 0)
         self.assertNotIn("sampling_temp", params)
         status, result = _http_json(f"{url}/jobs", api_key=self.api_key)
         self.assertEqual(status, 200)

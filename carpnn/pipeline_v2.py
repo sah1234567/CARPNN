@@ -465,14 +465,13 @@ def run_service_job(
 
         total_unique_before_hamming = int(len(combined_mpnn))
         filtered_out_by_hamming = 0
-        if params.min_hamming_distance is not None:
-            keep_mask = (combined_mpnn["hamming_to_wildtype"] >= params.min_hamming_distance) | (
-                combined_mpnn["is_parental"] & bool(params.keep_parental)
-            )
+        min_hamming = 0 if params.min_hamming_distance is None else params.min_hamming_distance
+        if not params.keep_parental:
+            combined_mpnn = combined_mpnn[~combined_mpnn["is_parental"]].reset_index(drop=True)
+        if min_hamming > 0:
+            keep_mask = (combined_mpnn["hamming_to_wildtype"] >= min_hamming) | combined_mpnn["is_parental"]
             filtered_out_by_hamming = int((~keep_mask).sum())
             combined_mpnn = combined_mpnn[keep_mask].reset_index(drop=True)
-        elif not params.keep_parental:
-            combined_mpnn = combined_mpnn[~combined_mpnn["is_parental"]].reset_index(drop=True)
 
         if combined_mpnn.empty:
             raise ValueError(

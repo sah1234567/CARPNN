@@ -311,7 +311,7 @@ class JobParameters:
     interface_cutoff: float = 4.0
     temperature: float = 0.4
     seed: int = 1
-    min_hamming_distance: int | None = None
+    min_hamming_distance: int = 0
     keep_parental: bool = True
     threshold_overrides: dict[str, Any] = field(default_factory=dict)
     boltz_diffusion_samples: int = 5
@@ -326,7 +326,10 @@ class JobParameters:
         unknown = set(raw.keys()) - allowed_fields
         if unknown:
             raise ValueError(f"Unknown job parameter(s): {sorted(unknown)}")
-        params = cls(**{k: copy.deepcopy(v) for k, v in raw.items()})
+        copied = {k: copy.deepcopy(v) for k, v in raw.items()}
+        if copied.get("min_hamming_distance") is None:
+            copied["min_hamming_distance"] = 0
+        params = cls(**copied)
         params.validate()
         return params
 
@@ -361,9 +364,10 @@ class JobParameters:
             raise ValueError("interface_cutoff must be > 0")
         if self.temperature <= 0:
             raise ValueError("temperature must be > 0")
-        if self.min_hamming_distance is not None:
-            if isinstance(self.min_hamming_distance, bool) or not isinstance(self.min_hamming_distance, int) or self.min_hamming_distance < 0:
-                raise ValueError("min_hamming_distance must be a non-negative integer or null")
+        if self.min_hamming_distance is None:
+            self.min_hamming_distance = 0
+        if isinstance(self.min_hamming_distance, bool) or not isinstance(self.min_hamming_distance, int) or self.min_hamming_distance < 0:
+            raise ValueError("min_hamming_distance must be a non-negative integer")
         samples = self.boltz_diffusion_samples
         if isinstance(samples, bool) or not isinstance(samples, int) or not 1 <= samples <= 5:
             raise ValueError("boltz_diffusion_samples must be an integer between 1 and 5")
