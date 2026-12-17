@@ -520,6 +520,12 @@ def run_service_job(
             recycling_steps=params.boltz_recycling_steps,
             runner=runner,
             on_stage=lambda s: _progress(s, 45, f"Executing {s}"),
+            on_retry=lambda attempt, total, delay, reason: _progress(
+                "boltz_external_msa_fetch",
+                45,
+                f"External MSA attempt {attempt}/{total} failed ({reason}); retrying in {int(round(delay))}s",
+            ),
+            cancel_event=cancel_event,
         )
         msa_audit = msa_result["audit"]
         folded_dir = msa_result["folded_dir"]

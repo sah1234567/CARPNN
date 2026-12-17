@@ -4,19 +4,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import threading
+import time
 from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
 from .config import DeploymentConfig, sanitize_for_archive
-from .legacy.runtime import CommandResult, CommandRunner, default_command_runner
+from .legacy.runtime import CommandResult, CommandRunner, JobCancelledError, default_command_runner
 
 
 VALID_EGRESS_POLICIES = ("target_only", "both_chains")
+DEFAULT_ONLINE_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (15.0, 30.0)
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "cuda out of memory",
+    "out of memory",
+    "cublas_status_alloc_failed",
+    "no cuda gpus are available",
+    "cuda error:",
+    "no such option",
+    "unrecognized arguments",
+)
 
 
 class ExternalMSAError(RuntimeError):
@@ -148,6 +163,220 @@ def _build_boltz_env(deployment: DeploymentConfig, *, include_msa_creds: bool) -
     return env
 
 
+def _tail_text(raw: Any, limit: int = 800) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = str(raw)
+    return text[-limit:]
+
+
+def _is_non_retryable_output(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _NON_RETRYABLE_ERROR_MARKERS)
+
+
+def _runner_accepts_timeout(runner: CommandRunner) -> bool:
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "timeout_seconds" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _invoke_runner(
+    runner: CommandRunner,
+    cmd: Sequence[str],
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+    *,
+    timeout_seconds: float | None = None,
+) -> CommandResult:
+    if timeout_seconds is not None and _runner_accepts_timeout(runner):
+        return runner(cmd, cwd, env, timeout_seconds=timeout_seconds)  # type: ignore[call-arg]
+    return runner(cmd, cwd, env)
+
+
+def _clean_online_attempt_outputs(folded_dir: Path) -> None:
+    """Remove partial/corrupted outputs (including stale out.tar.gz) before retrying."""
+    if not folded_dir.exists():
+        return
+    for child in list(folded_dir.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink()
+            except OSError:
+                pass
+
+
+def _wait_for_retry(delay: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None:
+        if cancel_event.is_set() or (delay > 0 and cancel_event.wait(delay)):
+            raise JobCancelledError("Job cancelled while waiting to retry external MSA fetch")
+    elif delay > 0:
+        time.sleep(delay)
+
+
+def _run_online_boltz_with_retry(
+    *,
+    online_cmd: Sequence[str],
+    folded_dir: Path,
+    deployment: DeploymentConfig,
+    expected_candidates: Sequence[str],
+    diffusion_samples: int,
+    require_target_msa_for: Sequence[tuple[str, str]],
+    runner: CommandRunner,
+    audit: dict[str, Any],
+    max_attempts: int,
+    retry_backoff_seconds: Sequence[float],
+    cancel_event: threading.Event | None,
+    on_retry: Callable[[int, int, float, str], None] | None,
+) -> dict[str, tuple[Path, int]]:
+    timeout_seconds = float(deployment.msa_timeout_seconds) if deployment.msa_timeout_seconds > 0 else None
+
+    for attempt in range(1, max_attempts + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Job cancelled before external MSA fetch attempt")
+        if attempt > 1:
+            _clean_online_attempt_outputs(folded_dir)
+
+        attempt_error: ExternalMSAError | None = None
+        retryable = True
+        timed_out = False
+
+        try:
+            res = _invoke_runner(
+                runner,
+                online_cmd,
+                None,
+                _build_boltz_env(deployment, include_msa_creds=True),
+                timeout_seconds=timeout_seconds,
+            )
+        except JobCancelledError:
+            raise
+        except (FileNotFoundError, PermissionError) as exc:
+            retryable = False
+            attempt_error = ExternalMSAError(
+                f"External MSA Boltz executable error: {exc}",
+                provider_url=deployment.msa_server_url,
+                stage="online_msa_fetch",
+                returncode=None,
+                stderr_tail=_tail_text(exc),
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            tail = _tail_text(exc.stderr or exc.output)
+            attempt_error = ExternalMSAError(
+                f"External MSA Boltz run timed out after {deployment.msa_timeout_seconds}s "
+                f"(attempt {attempt}/{max_attempts})",
+                provider_url=deployment.msa_server_url,
+                stage="online_msa_fetch",
+                returncode=None,
+                stderr_tail=tail,
+            )
+        except subprocess.CalledProcessError as exc:
+            tail = _tail_text(exc.stderr or exc.output)
+            retryable = not _is_non_retryable_output(tail)
+            attempt_error = ExternalMSAError(
+                f"External MSA Boltz run failed (exit code {exc.returncode})",
+                provider_url=deployment.msa_server_url,
+                stage="online_msa_fetch",
+                returncode=exc.returncode,
+                stderr_tail=tail,
+            )
+        else:
+            tail = _tail_text(res.stderr or res.stdout)
+            if res.returncode != 0:
+                retryable = not _is_non_retryable_output(tail)
+                attempt_error = ExternalMSAError(
+                    f"External MSA Boltz run returned non-zero exit code {res.returncode}",
+                    provider_url=deployment.msa_server_url,
+                    stage="online_msa_fetch",
+                    returncode=res.returncode,
+                    stderr_tail=tail,
+                )
+            else:
+                missing_online = _verify_candidate_outputs(folded_dir, expected_candidates, diffusion_samples)
+                if missing_online:
+                    retryable = not _is_non_retryable_output(tail)
+                    attempt_error = ExternalMSAError(
+                        "External MSA Boltz run exited 0 but failed to produce expected outputs: "
+                        + "; ".join(missing_online[:5]),
+                        provider_url=deployment.msa_server_url,
+                        stage="online_msa_verification",
+                        returncode=0,
+                        stderr_tail=tail,
+                    )
+                else:
+                    verified_msas: dict[str, tuple[Path, int]] = {}
+                    for target_seq, lead_name in require_target_msa_for:
+                        msa_csv = _find_generated_target_msa(folded_dir, lead_name)
+                        if msa_csv is None:
+                            attempt_error = ExternalMSAError(
+                                f"External MSA server did not produce target MSA CSV for {lead_name}",
+                                provider_url=deployment.msa_server_url,
+                                stage="online_msa_verification",
+                                returncode=0,
+                                stderr_tail=tail,
+                            )
+                            break
+                        row_count = _count_msa_rows(msa_csv)
+                        if row_count <= 0:
+                            attempt_error = ExternalMSAError(
+                                f"Generated target MSA CSV for {lead_name} is empty",
+                                provider_url=deployment.msa_server_url,
+                                stage="online_msa_verification",
+                                returncode=0,
+                                stderr_tail=tail,
+                            )
+                            break
+                        verified_msas[target_seq] = (msa_csv, row_count)
+
+                    if attempt_error is None:
+                        audit["online_attempts"].append(
+                            {
+                                "attempt": attempt,
+                                "status": "succeeded",
+                                "returncode": 0,
+                                "timed_out": False,
+                            }
+                        )
+                        return verified_msas
+
+        assert attempt_error is not None
+        audit["online_attempts"].append(
+            {
+                "attempt": attempt,
+                "status": "failed",
+                "stage": attempt_error.stage,
+                "returncode": attempt_error.returncode,
+                "timed_out": timed_out,
+                "retryable": retryable,
+                "error": str(attempt_error),
+            }
+        )
+        if not retryable or attempt >= max_attempts:
+            raise attempt_error
+
+        delay = (
+            float(retry_backoff_seconds[min(attempt - 1, len(retry_backoff_seconds) - 1)])
+            if retry_backoff_seconds
+            else 0.0
+        )
+        if on_retry is not None:
+            on_retry(attempt, max_attempts, delay, str(attempt_error))
+        _wait_for_retry(delay, cancel_event)
+
+    raise AssertionError("Unreachable: retry loop must either return or raise")
+
+
 def run_boltz_batch_with_external_msa(
     candidates: Sequence[BoltzCandidate],
     work_dir: Path | str,
@@ -157,10 +386,16 @@ def run_boltz_batch_with_external_msa(
     recycling_steps: int = 10,
     runner: CommandRunner = default_command_runner,
     on_stage: Callable[[str], None] | None = None,
+    on_retry: Callable[[int, int, float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    max_online_attempts: int = DEFAULT_ONLINE_MAX_ATTEMPTS,
+    retry_backoff_seconds: Sequence[float] = DEFAULT_RETRY_BACKOFF_SECONDS,
 ) -> dict[str, Any]:
     """Run Boltz-2 predictions using external MSA API with target-only egress & MSA reuse."""
     if not candidates:
         raise ValueError("Candidate list cannot be empty.")
+    if max_online_attempts < 1:
+        raise ValueError(f"max_online_attempts must be >= 1, got {max_online_attempts}")
 
     policy = deployment.msa_egress_policy
     if policy not in VALID_EGRESS_POLICIES:
@@ -180,6 +415,9 @@ def run_boltz_batch_with_external_msa(
         "auth_configured": bool(
             deployment.msa_server_username or deployment.msa_server_password or deployment.msa_api_key
         ),
+        "msa_timeout_seconds": deployment.msa_timeout_seconds,
+        "max_online_attempts": max_online_attempts,
+        "online_attempts": [],
         "external_sequences_sent": [],
         "local_only_sequences_count": 0,
         "cached_target_msa_files": {},
@@ -198,6 +436,7 @@ def run_boltz_batch_with_external_msa(
 
         if policy == "target_only":
             audit["local_only_sequences_count"] = len(candidates)
+            required_leads: list[tuple[str, str]] = []
             for target_seq, group in by_target.items():
                 lead = group[0]
                 t_hash = _seq_sha256(target_seq)
@@ -218,6 +457,7 @@ def run_boltz_batch_with_external_msa(
                     target_msa=None,
                 )
                 audit["online_candidates"].append(lead.prediction_name)
+                required_leads.append((target_seq, lead.prediction_name))
 
             if on_stage:
                 on_stage("boltz_external_msa_fetch")
@@ -240,58 +480,25 @@ def run_boltz_batch_with_external_msa(
                 deployment.msa_server_url,
                 "--write_full_pae",
             ]
-            try:
-                res = runner(online_cmd, None, _build_boltz_env(deployment, include_msa_creds=True))
-            except subprocess.CalledProcessError as exc:
-                raise ExternalMSAError(
-                    f"External MSA Boltz run failed (exit code {exc.returncode})",
-                    provider_url=deployment.msa_server_url,
-                    stage="online_msa_fetch",
-                    returncode=exc.returncode,
-                    stderr_tail=(exc.stderr or exc.stdout or "")[-800:],
-                ) from exc
-            if res.returncode != 0:
-                raise ExternalMSAError(
-                    f"External MSA Boltz run returned non-zero exit code {res.returncode}",
-                    provider_url=deployment.msa_server_url,
-                    stage="online_msa_fetch",
-                    returncode=res.returncode,
-                    stderr_tail=(res.stderr or res.stdout or "")[-800:],
-                )
+            verified_msas = _run_online_boltz_with_retry(
+                online_cmd=online_cmd,
+                folded_dir=folded_dir,
+                deployment=deployment,
+                expected_candidates=audit["online_candidates"],
+                diffusion_samples=diffusion_samples,
+                require_target_msa_for=required_leads,
+                runner=runner,
+                audit=audit,
+                max_attempts=max_online_attempts,
+                retry_backoff_seconds=retry_backoff_seconds,
+                cancel_event=cancel_event,
+                on_retry=on_retry,
+            )
 
-            missing_online = _verify_candidate_outputs(folded_dir, audit["online_candidates"], diffusion_samples)
-            if missing_online:
-                raise ExternalMSAError(
-                    "External MSA Boltz run exited 0 but failed to produce expected outputs: "
-                    + "; ".join(missing_online[:5]),
-                    provider_url=deployment.msa_server_url,
-                    stage="online_msa_verification",
-                    returncode=0,
-                    stderr_tail=(res.stderr or res.stdout or "")[-800:],
-                )
-
-            # Locate cached target MSA CSVs and prepare reuse YAMLs for remaining candidates.
-            target_msa_map: dict[str, Path] = {}
+            # Prepare local-reuse YAMLs for remaining candidates using verified target MSA CSVs.
             for target_seq, group in by_target.items():
-                lead = group[0]
                 t_hash = _seq_sha256(target_seq)
-                msa_csv = _find_generated_target_msa(folded_dir, lead.prediction_name)
-                if msa_csv is None:
-                    raise ExternalMSAError(
-                        f"External MSA server did not produce target MSA CSV for {lead.prediction_name}",
-                        provider_url=deployment.msa_server_url,
-                        stage="online_msa_verification",
-                        returncode=0,
-                    )
-                row_count = _count_msa_rows(msa_csv)
-                if row_count <= 0:
-                    raise ExternalMSAError(
-                        f"Generated target MSA CSV for {lead.prediction_name} is empty",
-                        provider_url=deployment.msa_server_url,
-                        stage="online_msa_verification",
-                        returncode=0,
-                    )
-                target_msa_map[target_seq] = msa_csv
+                msa_csv, row_count = verified_msas[target_seq]
                 audit["cached_target_msa_files"][t_hash] = {
                     "path": str(msa_csv),
                     "row_count": row_count,
@@ -335,7 +542,7 @@ def run_boltz_batch_with_external_msa(
                         provider_url=deployment.msa_server_url,
                         stage="reuse_prediction",
                         returncode=exc.returncode,
-                        stderr_tail=(exc.stderr or exc.stdout or "")[-800:],
+                        stderr_tail=_tail_text(exc.stderr or exc.output),
                     ) from exc
                 if res_reuse.returncode != 0:
                     raise ExternalMSAError(
@@ -343,7 +550,7 @@ def run_boltz_batch_with_external_msa(
                         provider_url=deployment.msa_server_url,
                         stage="reuse_prediction",
                         returncode=res_reuse.returncode,
-                        stderr_tail=(res_reuse.stderr or res_reuse.stdout or "")[-800:],
+                        stderr_tail=_tail_text(res_reuse.stderr or res_reuse.stdout),
                     )
                 missing_reuse = _verify_candidate_outputs(folded_dir, audit["reuse_candidates"], diffusion_samples)
                 if missing_reuse:
@@ -374,6 +581,8 @@ def run_boltz_batch_with_external_msa(
                     target_msa=None,
                 )
                 audit["online_candidates"].append(cand.prediction_name)
+            if on_stage:
+                on_stage("boltz_external_msa_fetch")
             online_cmd = [
                 str(deployment.tools.boltz_path),
                 "predict",
@@ -393,23 +602,20 @@ def run_boltz_batch_with_external_msa(
                 deployment.msa_server_url,
                 "--write_full_pae",
             ]
-            res = runner(online_cmd, None, _build_boltz_env(deployment, include_msa_creds=True))
-            if res.returncode != 0:
-                raise ExternalMSAError(
-                    f"External MSA Boltz run failed (exit code {res.returncode})",
-                    provider_url=deployment.msa_server_url,
-                    stage="online_msa_fetch",
-                    returncode=res.returncode,
-                    stderr_tail=(res.stderr or res.stdout or "")[-800:],
-                )
-            missing_all = _verify_candidate_outputs(folded_dir, audit["online_candidates"], diffusion_samples)
-            if missing_all:
-                raise ExternalMSAError(
-                    "External MSA Boltz run missed expected outputs: " + "; ".join(missing_all[:5]),
-                    provider_url=deployment.msa_server_url,
-                    stage="online_msa_verification",
-                    returncode=0,
-                )
+            _run_online_boltz_with_retry(
+                online_cmd=online_cmd,
+                folded_dir=folded_dir,
+                deployment=deployment,
+                expected_candidates=audit["online_candidates"],
+                diffusion_samples=diffusion_samples,
+                require_target_msa_for=(),
+                runner=runner,
+                audit=audit,
+                max_attempts=max_online_attempts,
+                retry_backoff_seconds=retry_backoff_seconds,
+                cancel_event=cancel_event,
+                on_retry=on_retry,
+            )
 
         audit["status"] = "succeeded"
         return {

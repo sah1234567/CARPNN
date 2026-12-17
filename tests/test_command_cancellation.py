@@ -71,3 +71,33 @@ time.sleep(20)
                 future.result(timeout=8)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", port))
+
+    def test_timeout_terminates_descendant_and_raises_timeout_expired(self):
+        child = """
+import signal, socket, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sock = socket.socket()
+sock.bind(('127.0.0.1', 0))
+sock.listen()
+Path('port').write_text(str(sock.getsockname()[1]))
+time.sleep(20)
+"""
+        parent = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, '-c', sys.argv[1]])
+time.sleep(20)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            started = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                default_command_runner(
+                    [sys.executable, "-c", parent, child], Path(tmp), timeout_seconds=0.8
+                )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 6.0)
+            marker = Path(tmp) / "port"
+            if marker.exists() and marker.stat().st_size:
+                port = int(marker.read_text())
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))

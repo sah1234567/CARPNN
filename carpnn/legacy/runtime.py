@@ -65,27 +65,45 @@ def default_command_runner(
     env: Mapping[str, str] | None = None,
     *,
     cancel_event: threading.Event | None = None,
+    timeout_seconds: float | None = None,
 ) -> CommandResult:
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds!r}")
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
-    if cancel_event is not None:
-        if cancel_event.is_set():
+    if cancel_event is not None or timeout_seconds is not None:
+        if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Job cancelled before starting external command")
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         with subprocess.Popen(
             list(cmd), cwd=cwd, env=merged_env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix",
         ) as proc:
-            while not cancel_event.is_set():
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _stop_command(proc)
+                    raise JobCancelledError("Job cancelled during external command")
+                wait_slice = 0.25
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _stop_command(proc)
+                        try:
+                            stdout, stderr = proc.communicate(timeout=1.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            stdout, stderr = "", ""
+                        raise subprocess.TimeoutExpired(
+                            cmd=list(cmd), timeout=timeout_seconds, output=stdout, stderr=stderr
+                        )
+                    wait_slice = min(wait_slice, remaining)
                 try:
-                    stdout, stderr = proc.communicate(timeout=0.25)
+                    stdout, stderr = proc.communicate(timeout=wait_slice)
                 except subprocess.TimeoutExpired:
                     continue
                 if proc.returncode:
                     raise subprocess.CalledProcessError(proc.returncode, proc.args, stdout, stderr)
                 return CommandResult(tuple(map(str, cmd)), proc.returncode, stdout, stderr)
-            _stop_command(proc)
-            raise JobCancelledError("Job cancelled during external command")
 
     completed = subprocess.run(
         list(cmd),
