@@ -63,19 +63,29 @@ def extract_boltz_pae(pdb_path, pae_path, binder_chain="A", target_chain="B"):
         pae_res[key] = pae_interaction
         inter_keys.append(key)
 
-    # Select canonical pae_interaction safely for arbitrary chain pairs and monomers
-    preferred = [
-        f"pae_interaction_{binder_chain}_{target_chain}",
-        f"pae_interaction_{target_chain}_{binder_chain}",
-        "pae_interaction_A_B",
-    ]
-    for key in preferred:
-        if key in pae_res:
-            pae_res["pae_interaction"] = pae_res[key]
-            break
+    # Select canonical pae_interaction safely for single-chain or multi-chain target complexes
+    requested_targets = [c.strip() for c in str(target_chain).split(",") if c.strip() and c.strip() in chain_idx_map and c.strip() != binder_chain]
+    if len(requested_targets) > 1 and binder_chain in chain_idx_map:
+        sb, eb = chain_idx_map[binder_chain]
+        binder_idx = np.arange(sb, eb + 1)
+        target_idx = np.concatenate([np.arange(chain_idx_map[cid][0], chain_idx_map[cid][1] + 1) for cid in requested_targets])
+        pae_inter1 = np.mean(pae_file[np.ix_(binder_idx, target_idx)])
+        pae_inter2 = np.mean(pae_file[np.ix_(target_idx, binder_idx)])
+        pae_res["pae_interaction"] = (pae_inter1 + pae_inter2) / 2
     else:
-        if inter_keys:
-            pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
+        single_target = requested_targets[0] if len(requested_targets) == 1 else str(target_chain)
+        preferred = [
+            f"pae_interaction_{binder_chain}_{single_target}",
+            f"pae_interaction_{single_target}_{binder_chain}",
+            "pae_interaction_A_B",
+        ]
+        for key in preferred:
+            if key in pae_res:
+                pae_res["pae_interaction"] = pae_res[key]
+                break
+        else:
+            if inter_keys:
+                pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
 
     pae_res_serialized = {
         k: round(float(v), 4) for k, v in pae_res.items()

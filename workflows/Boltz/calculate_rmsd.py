@@ -86,98 +86,84 @@ def aligned_chain_rmsd_over_other_chain(
     elif align_pdb.endswith(".cif"):
         align_structure = MMCIFParser(QUIET=True).get_structure("align", align_pdb)
 
-    # Alignment chains (used for alignment and superposition)
-    ref_align_chain = ref_structure[0][reference_align_chain_id]
-    align_align_chain = align_structure[0][align_align_chain_id]
+    def _parse_chain_ids(raw_ids):
+        if isinstance(raw_ids, (list, tuple)):
+            return [str(c).strip() for c in raw_ids if str(c).strip()]
+        return [c.strip() for c in str(raw_ids).split(",") if c.strip()]
 
-    # RMSD chains (used for final RMSD calculation)
-    ref_rmsd_chain = ref_structure[0][reference_rmsd_chain_id]
-    align_rmsd_chain = align_structure[0][align_rmsd_chain_id]
-
-    # Sequence and residue extraction from alignment chains
-    ref_seq, ref_residues = get_sequence_and_residues(ref_align_chain)
-    align_seq, align_residues = get_sequence_and_residues(align_align_chain)
-
-    ref_seq_str = ''.join(ref_seq)
-    align_seq_str = ''.join(align_seq)
+    ref_align_ids = _parse_chain_ids(reference_align_chain_id)
+    align_align_ids = _parse_chain_ids(align_align_chain_id)
+    ref_rmsd_ids = _parse_chain_ids(reference_rmsd_chain_id)
+    align_rmsd_ids = _parse_chain_ids(align_rmsd_chain_id)
+    if len(ref_align_ids) != len(align_align_ids):
+        raise ValueError(f"Mismatched alignment chain counts: {ref_align_ids} vs {align_align_ids}")
+    if len(ref_rmsd_ids) != len(align_rmsd_ids):
+        raise ValueError(f"Mismatched RMSD chain counts: {ref_rmsd_ids} vs {align_rmsd_ids}")
 
     atoms_ref = []
     atoms_align = []
 
-    # First sequence alignment (used for superposition)
-    if seq_align_first:
-        alignments = pairwise2.align.globalxx(ref_seq_str, align_seq_str)
-        aligned1, aligned2 = alignments[0].seqA, alignments[0].seqB
+    # First sequence alignment per chain pair (used for superposition across 1 or more chains)
+    for r_cid, a_cid in zip(ref_align_ids, align_align_ids):
+        ref_align_chain = ref_structure[0][r_cid]
+        align_align_chain = align_structure[0][a_cid]
+        ref_seq, ref_residues = get_sequence_and_residues(ref_align_chain)
+        align_seq, align_residues = get_sequence_and_residues(align_align_chain)
 
-        idx_ref = idx_align = 0
-        aligned_count = 0
-
-        for a1, a2 in zip(aligned1, aligned2):
-            if a1 != '-' and a2 != '-':
-                atoms_ref.append(ref_residues[idx_ref]['CA'])
-                atoms_align.append(align_residues[idx_align]['CA'])
-                aligned_count += 1
-            if a1 != '-':
-                idx_ref += 1
-            if a2 != '-':
-                idx_align += 1
-
-        #print(f"[Alignment 1: chain {align_align_chain_id} to chain {reference_align_chain_id}] Aligned residues: {aligned_count}")
-        if aligned_count < len(ref_seq)*0.8:
-            print("Warning: The total sequence-aligned residues are less than 80% of the reference sequence. This result is likely inacccurate")
-    else:
-        # Directly match residues by index without sequence alignment
-        for ref_res, align_res in zip(ref_residues, align_residues):
-            if 'CA' in ref_res and 'CA' in align_res:
-                atoms_ref.append(ref_res['CA'])
-                atoms_align.append(align_res['CA'])
-        #print(f"[Alignment 1 chain {align_align_chain_id} to chain {reference_align_chain_id}] Aligned residues (by index): {len(atoms_ref)}")
-
-    # Superimpose align_structure onto ref_structure
-    #print(f"atoms ref: {len(atoms_ref)}")
-    #print(f"atoms align: {len(atoms_align)}")
+        if seq_align_first:
+            alignments = pairwise2.align.globalxx(''.join(ref_seq), ''.join(align_seq))
+            aligned1, aligned2 = alignments[0].seqA, alignments[0].seqB
+            idx_ref = idx_align = 0
+            aligned_count = 0
+            for a1, a2 in zip(aligned1, aligned2):
+                if a1 != '-' and a2 != '-':
+                    atoms_ref.append(ref_residues[idx_ref]['CA'])
+                    atoms_align.append(align_residues[idx_align]['CA'])
+                    aligned_count += 1
+                if a1 != '-':
+                    idx_ref += 1
+                if a2 != '-':
+                    idx_align += 1
+            if aligned_count < len(ref_seq) * 0.8:
+                print("Warning: The total sequence-aligned residues are less than 80% of the reference sequence. This result is likely inacccurate")
+        else:
+            for ref_res, align_res in zip(ref_residues, align_residues):
+                if 'CA' in ref_res and 'CA' in align_res:
+                    atoms_ref.append(ref_res['CA'])
+                    atoms_align.append(align_res['CA'])
 
     sup = Superimposer()
     sup.set_atoms(atoms_ref, atoms_align)
     sup.apply(align_structure.get_atoms())
 
-    #print("Superimposition done.")
-
-    # Extract coordinates for RMSD computation
-    if seq_align_second:
-        # Sequence-align RMSD chains and compute RMSD only on aligned residues
-        ref_seq2, ref_res2 = get_sequence_and_residues(ref_rmsd_chain)
-        align_seq2, align_res2 = get_sequence_and_residues(align_rmsd_chain)
-
-        ref_seq2_str = ''.join(ref_seq2)
-        align_seq2_str = ''.join(align_seq2)
-
-        alignments2 = pairwise2.align.globalxx(ref_seq2_str, align_seq2_str)
-        aligned1, aligned2 = alignments2[0].seqA, alignments2[0].seqB
-
-        idx_ref = idx_align = 0
-        ref_coords = []
-        align_coords = []
-        aligned_count2 = 0
-
-        for a1, a2 in zip(aligned1, aligned2):
-            if a1 != '-' and a2 != '-':
-                if 'CA' in ref_res2[idx_ref] and 'CA' in align_res2[idx_align]:
-                    ref_coords.append(ref_res2[idx_ref]['CA'].get_coord())
-                    align_coords.append(align_res2[idx_align]['CA'].get_coord())
-                    aligned_count2 += 1
-            if a1 != '-':
-                idx_ref += 1
-            if a2 != '-':
-                idx_align += 1
-
-        #print(f"[Alignment 2: chain {align_rmsd_chain_id} to chain {reference_rmsd_chain_id}] Aligned residues: {aligned_count2}")
-        if aligned_count2 < len(ref_seq2)*0.8:
-            print("Warning: The total sequence-aligned residues are less than 80% of the reference sequence. This result is likely inacccurate")
-    else:
-        ref_coords = [res['CA'].get_coord() for res in ref_rmsd_chain if 'CA' in res]
-        align_coords = [res['CA'].get_coord() for res in align_rmsd_chain if 'CA' in res]
-        #print(f"[Alignment 2: chain {align_rmsd_chain_id} to chain {reference_rmsd_chain_id}] Aligned residues (by index): {len(ref_coords)}")
+    # Extract coordinates for RMSD computation across 1 or more chains
+    ref_coords = []
+    align_coords = []
+    for r_cid, a_cid in zip(ref_rmsd_ids, align_rmsd_ids):
+        ref_rmsd_chain = ref_structure[0][r_cid]
+        align_rmsd_chain = align_structure[0][a_cid]
+        if seq_align_second:
+            ref_seq2, ref_res2 = get_sequence_and_residues(ref_rmsd_chain)
+            align_seq2, align_res2 = get_sequence_and_residues(align_rmsd_chain)
+            alignments2 = pairwise2.align.globalxx(''.join(ref_seq2), ''.join(align_seq2))
+            aligned1, aligned2 = alignments2[0].seqA, alignments2[0].seqB
+            idx_ref = idx_align = 0
+            aligned_count2 = 0
+            for a1, a2 in zip(aligned1, aligned2):
+                if a1 != '-' and a2 != '-':
+                    if 'CA' in ref_res2[idx_ref] and 'CA' in align_res2[idx_align]:
+                        ref_coords.append(ref_res2[idx_ref]['CA'].get_coord())
+                        align_coords.append(align_res2[idx_align]['CA'].get_coord())
+                        aligned_count2 += 1
+                if a1 != '-':
+                    idx_ref += 1
+                if a2 != '-':
+                    idx_align += 1
+            if aligned_count2 < len(ref_seq2) * 0.8:
+                print("Warning: The total sequence-aligned residues are less than 80% of the reference sequence. This result is likely inacccurate")
+        else:
+            ref_coords.extend(res['CA'].get_coord() for res in ref_rmsd_chain if 'CA' in res)
+            align_coords.extend(res['CA'].get_coord() for res in align_rmsd_chain if 'CA' in res)
 
     #print(f"ref coords (chain {ref_rmsd_chain}): {len(ref_coords)}")
     #print(f"align coords (chain {align_rmsd_chain}): {len(align_coords)}")

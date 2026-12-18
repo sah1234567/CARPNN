@@ -58,33 +58,126 @@ def extract_pdb_chain_sequences(pdb_source: Path | str | io.TextIOBase) -> dict[
     return chains
 
 
+def _match_sequence_to_chains(
+    chain_seqs: Mapping[str, str],
+    cleaned_seq: str,
+    *,
+    role_label: str,
+) -> tuple[list[str], str]:
+    exact_matches = [cid for cid, seq in chain_seqs.items() if seq == cleaned_seq]
+    if exact_matches:
+        return exact_matches, "exact"
+
+    pdb_in_query = [
+        cid for cid, seq in chain_seqs.items() if len(seq) >= MIN_SUBSTRING_MATCH_LEN and seq in cleaned_seq
+    ]
+    query_in_pdb = [
+        cid for cid, seq in chain_seqs.items() if len(cleaned_seq) >= MIN_SUBSTRING_MATCH_LEN and cleaned_seq in seq
+    ]
+    if pdb_in_query and not query_in_pdb:
+        return pdb_in_query, f"pdb_subsequence_of_{role_label}"
+    if query_in_pdb and not pdb_in_query:
+        return query_in_pdb, f"{role_label}_subsequence_of_pdb"
+    if pdb_in_query or query_in_pdb:
+        return sorted(set(pdb_in_query) | set(query_in_pdb)), "substring_ambiguous"
+    return [], "none"
+
+
 def resolve_chains_for_complex(
     pdb_source: Path | str | io.TextIOBase,
     *,
     design_chain: str | None = None,
     target_chain: str | None = None,
     target_sequence: str | None = None,
+    binder_sequence: str | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    """Resolve and validate (design_chain, target_chain) using optional target_sequence matching."""
+    """Resolve and validate (design_chain, target_chain[,target_chain2...]) for a complex PDB."""
     chain_seqs = extract_pdb_chain_sequences(pdb_source)
     if not chain_seqs:
         raise ValueError("No standard protein chains found in input PDB.")
     chain_lengths = {cid: len(seq) for cid, seq in chain_seqs.items()}
 
+    if binder_sequence is not None:
+        if not isinstance(binder_sequence, str):
+            raise ValueError("binder_sequence must be a string.")
+        cleaned_binder = re.sub(r"\s+", "", binder_sequence).upper()
+        if not cleaned_binder:
+            raise ValueError("binder_sequence must not be empty.")
+        invalid_chars = sorted(set(cleaned_binder) - config.STANDARD_AMINO_ACIDS)
+        if invalid_chars:
+            raise ValueError(f"binder_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
+
+        matched, match_type = _match_sequence_to_chains(chain_seqs, cleaned_binder, role_label="binder")
+        if not matched:
+            raise ValueError(
+                f"binder_sequence (len={len(cleaned_binder)}) did not match any protein chain in PDB "
+                f"(available chains: {chain_lengths})."
+            )
+        if design_chain is not None:
+            if design_chain not in chain_seqs:
+                raise ValueError(f"Explicit design_chain {design_chain!r} not found in PDB chains {list(chain_seqs)}.")
+            if design_chain not in matched:
+                raise ValueError(
+                    f"Chain swap detected: binder_sequence matched chain(s) {matched}, "
+                    f"which conflicts with explicit design_chain {design_chain!r}."
+                )
+            resolved_design = design_chain
+            mode = "verified_with_binder_sequence"
+        else:
+            if len(matched) > 1:
+                raise ValueError(
+                    f"binder_sequence ambiguously matched multiple PDB chains {matched}; "
+                    "specify design_chain explicitly."
+                )
+            resolved_design = matched[0]
+            mode = "inferred_from_binder_sequence"
+
+        if target_chain is not None:
+            resolved_targets = config.parse_target_chains(target_chain)
+            missing = [cid for cid in resolved_targets if cid not in chain_seqs]
+            if missing:
+                raise ValueError(f"Explicit target_chain(s) {missing} not found in PDB chains {list(chain_seqs)}.")
+            if resolved_design in resolved_targets:
+                raise ValueError(
+                    f"Chain swap detected: binder_sequence matched chain {resolved_design!r}, "
+                    f"which is included in target_chain {target_chain!r}."
+                )
+        else:
+            resolved_targets = [cid for cid in chain_seqs if cid != resolved_design]
+            if not resolved_targets:
+                raise ValueError(
+                    f"binder_sequence matched the only protein chain {resolved_design!r} in PDB; "
+                    "a complex must also contain at least one target chain."
+                )
+
+        target_chain_str = ",".join(resolved_targets)
+        return resolved_design, target_chain_str, {
+            "mode": mode,
+            "match_type": match_type,
+            "matched_binder_chain": resolved_design,
+            "resolved_design_chain": resolved_design,
+            "resolved_target_chain": target_chain_str,
+            "resolved_target_chains": resolved_targets,
+            "pdb_chain_lengths": chain_lengths,
+        }
+
     if target_sequence is None:
         resolved_design = design_chain or "A"
-        resolved_target = target_chain or "B"
+        resolved_targets = config.parse_target_chains(target_chain or "B")
         if resolved_design not in chain_seqs:
             raise ValueError(f"design_chain {resolved_design!r} not found in PDB chains {list(chain_seqs)}")
-        if resolved_target not in chain_seqs:
-            raise ValueError(f"target_chain {resolved_target!r} not found in PDB chains {list(chain_seqs)}")
-        if resolved_design == resolved_target:
+        missing_targets = [cid for cid in resolved_targets if cid not in chain_seqs]
+        if missing_targets:
+            raise ValueError(f"target_chain {target_chain!r} not found in PDB chains {list(chain_seqs)}")
+        if resolved_design in resolved_targets:
             raise ValueError("design_chain and target_chain must differ.")
-        return resolved_design, resolved_target, {
+        target_chain_str = ",".join(resolved_targets)
+        return resolved_design, target_chain_str, {
             "mode": "explicit",
             "match_type": None,
             "resolved_design_chain": resolved_design,
-            "resolved_target_chain": resolved_target,
+            "resolved_target_chain": target_chain_str,
+            "resolved_target_chains": resolved_targets,
             "pdb_chain_lengths": chain_lengths,
         }
 
@@ -97,26 +190,7 @@ def resolve_chains_for_complex(
     if invalid_chars:
         raise ValueError(f"target_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
 
-    # Pass 1: exact sequence match
-    exact_matches = [cid for cid, seq in chain_seqs.items() if seq == cleaned_target]
-    match_type = "exact"
-    matched = exact_matches
-
-    # Pass 2: high-confidence contiguous substring match (handles truncated ectodomains vs full-length target)
-    if not matched:
-        pdb_in_target = [
-            cid for cid, seq in chain_seqs.items() if len(seq) >= MIN_SUBSTRING_MATCH_LEN and seq in cleaned_target
-        ]
-        target_in_pdb = [
-            cid for cid, seq in chain_seqs.items() if len(cleaned_target) >= MIN_SUBSTRING_MATCH_LEN and cleaned_target in seq
-        ]
-        if pdb_in_target and not target_in_pdb:
-            matched, match_type = pdb_in_target, "pdb_subsequence_of_target"
-        elif target_in_pdb and not pdb_in_target:
-            matched, match_type = target_in_pdb, "target_subsequence_of_pdb"
-        elif pdb_in_target or target_in_pdb:
-            matched = sorted(set(pdb_in_target) | set(target_in_pdb))
-            match_type = "substring_ambiguous"
+    matched, match_type = _match_sequence_to_chains(chain_seqs, cleaned_target, role_label="target")
 
     if not matched:
         raise ValueError(
@@ -184,8 +258,12 @@ def resolve_chains_for_complex(
         "matched_target_chain": matched_target,
         "resolved_design_chain": resolved_design,
         "resolved_target_chain": resolved_target,
+        "resolved_target_chains": [resolved_target],
         "pdb_chain_lengths": chain_lengths,
     }
+
+
+_TARGET_CHAIN_POOL = "BCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
 def prepare_working_complex_pdb(
@@ -195,15 +273,19 @@ def prepare_working_complex_pdb(
     design_chain: str,
     target_chain: str,
 ) -> dict[str, Any]:
-    """Validate and normalize input complex PDB so binder=chain A and target=chain B (contiguous numbering)."""
+    """Validate and normalize input complex PDB so binder=chain A and target=chains B[,C,...]."""
     parser = PDBParser(QUIET=True)
     structure = parser.get_structure("parent", str(input_pdb))
     model = structure[0]
     available = [c.id for c in model]
+    target_chains = config.parse_target_chains(target_chain)
     if design_chain not in available:
         raise ValueError(f"design_chain {design_chain!r} not found in PDB chains {available}")
-    if target_chain not in available:
+    missing_targets = [cid for cid in target_chains if cid not in available]
+    if missing_targets:
         raise ValueError(f"target_chain {target_chain!r} not found in PDB chains {available}")
+    if len(target_chains) > len(_TARGET_CHAIN_POOL):
+        raise ValueError("Too many target chains for PDB chain naming.")
 
     def _copy_standard_chain(src_chain, new_id: str) -> tuple[Chain, str]:
         dst = Chain(new_id)
@@ -224,15 +306,23 @@ def prepare_working_complex_pdb(
         return dst, "".join(seq_chars)
 
     chain_a, binder_seq = _copy_standard_chain(model[design_chain], "A")
-    chain_b, target_seq = _copy_standard_chain(model[target_chain], "B")
     if not binder_seq:
         raise ValueError(f"No standard amino acid residues found in design_chain {design_chain!r}")
-    if not target_seq:
-        raise ValueError(f"No standard amino acid residues found in target_chain {target_chain!r}")
 
     new_model = Model(0)
     new_model.add(chain_a)
-    new_model.add(chain_b)
+
+    working_target_chains: list[str] = []
+    target_chain_sequences: dict[str, str] = {}
+    for idx, orig_tid in enumerate(target_chains):
+        new_tid = _TARGET_CHAIN_POOL[idx]
+        t_chain, t_seq = _copy_standard_chain(model[orig_tid], new_tid)
+        if not t_seq:
+            raise ValueError(f"No standard amino acid residues found in target_chain {orig_tid!r}")
+        new_model.add(t_chain)
+        working_target_chains.append(new_tid)
+        target_chain_sequences[new_tid] = t_seq
+
     new_struct = Structure("carpnn_working")
     new_struct.add(new_model)
 
@@ -241,15 +331,20 @@ def prepare_working_complex_pdb(
     io.set_structure(new_struct)
     io.save(str(output_pdb))
 
+    working_target_str = ",".join(working_target_chains)
+    combined_target_seq = ":".join(target_chain_sequences[cid] for cid in working_target_chains)
     return {
         "original_design_chain": design_chain,
-        "original_target_chain": target_chain,
+        "original_target_chain": ",".join(target_chains),
+        "original_target_chains": target_chains,
         "working_binder_chain": "A",
-        "working_target_chain": "B",
+        "working_target_chain": working_target_str,
+        "working_target_chains": working_target_chains,
+        "target_chain_sequences": target_chain_sequences,
         "binder_length": len(binder_seq),
-        "target_length": len(target_seq),
+        "target_length": sum(len(s) for s in target_chain_sequences.values()),
         "parental_binder_sequence": binder_seq,
-        "target_sequence": target_seq,
+        "target_sequence": combined_target_seq,
         "working_pdb": str(output_pdb),
     }
 
@@ -359,12 +454,18 @@ def run_service_job(
             design_chain=params.design_chain,
             target_chain=params.target_chain,
             target_sequence=params.target_sequence,
+            binder_sequence=params.binder_sequence,
         )
         chain_meta = prepare_working_complex_pdb(
             copied_input,
             working_pdb,
             design_chain=resolved_design,
             target_chain=resolved_target,
+        )
+        working_target_chain = chain_meta["working_target_chain"]
+        working_target_pairs = tuple(
+            (cid, chain_meta["target_chain_sequences"][cid])
+            for cid in chain_meta["working_target_chains"]
         )
         chain_meta["chain_resolution"] = chain_resolution
         effective_cfg["chain_resolution"] = chain_resolution
@@ -374,7 +475,7 @@ def run_service_job(
         legacy_mpnn.extract_interface_residues(
             working_pdb,
             binder_chain="A",
-            target_chain="B",
+            target_chain=working_target_chain,
             cutoff=params.interface_cutoff,
             output_json=iface_jsonl,
             config=legacy_cfg,
@@ -415,7 +516,7 @@ def run_service_job(
                 suffix,
                 out_dir,
                 binder_chain="A",
-                target_chain="B",
+                target_chain=working_target_chain,
                 batch_size=batch_size,
                 num_batch=num_batch,
                 temperature=params.temperature,
@@ -508,6 +609,7 @@ def run_service_job(
                 prediction_name=str(r["prediction_name"]),
                 binder_seq=str(r["binder_seq"]),
                 target_seq=str(r["target_seq"]),
+                target_chains=working_target_pairs,
             )
             for _, r in combined_mpnn.iterrows()
         ]
@@ -537,7 +639,13 @@ def run_service_job(
         _progress(current_stage, 60, "Computing ipSAE, PAE, Rosetta interface metrics, and Binder_pLDDT")
         legacy_scoring.run_ipsae_batch(folded_dir, config=legacy_cfg, runner=runner)
         _check_cancel(current_stage)
-        legacy_scoring.run_pae_batch(folded_dir, config=legacy_cfg, runner=runner)
+        legacy_scoring.run_pae_batch(
+            folded_dir,
+            binder_chain="A",
+            target_chain=working_target_chain,
+            config=legacy_cfg,
+            runner=runner,
+        )
         _check_cancel(current_stage)
         legacy_scoring.run_rosetta_batch(
             folded_dir,
@@ -620,7 +728,7 @@ def run_service_job(
                 "--binder_chain",
                 "A",
                 "--target_chain",
-                "B",
+                working_target_chain,
                 "--monomer_chain",
                 "A",
                 "--all",

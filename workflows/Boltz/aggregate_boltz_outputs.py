@@ -86,7 +86,7 @@ def load_boltz(pred_dir, colab_input=None, output_format="pdb", binder_chain="A"
         merged_df = merged_df.merge(colab_input_df[["id", "chain_a_seq", "chain_b_seq"]], left_on="prediction_name", right_on="id", how="left")
     
     ## Load ipsae outputs
-    ipsae_df = load_ipsae_dir(prediction_dir)
+    ipsae_df = load_ipsae_dir(prediction_dir, binder_chain=binder_chain)
     if len(ipsae_df) > 0:
         ipsae_df["pdb_model_name"] = ipsae_df["Model"].apply(lambda x: os.path.basename(x))
         merged_df = merged_df.merge(ipsae_df, on="pdb_model_name", how="left")
@@ -98,7 +98,7 @@ def load_boltz(pred_dir, colab_input=None, output_format="pdb", binder_chain="A"
         merged_df = merged_df.merge(combined_interface_df, on="pdb_model_name", how="left")
     return merged_df
 
-def load_pdb_ipsae(pdb,max_only=True):
+def load_pdb_ipsae(pdb, max_only=True, binder_chain="A"):
     """
     Given PDB filename, load its ipsae metrics assuming the ipsae files are available in the same directory
     """
@@ -148,9 +148,13 @@ def load_pdb_ipsae(pdb,max_only=True):
             if not max_val.empty:
                 col_name_max = f"Chn1_{c1}_to_Chn2_{c2}_ipSAE_max"
                 ipsae_df[col_name_max] = max_val.item()
-        # Collapse the dataframe to a single row containing all new columns
-        # We keep only the global 'max' type row and drop duplicates
-        ipsae_df = ipsae_df[ipsae_df["Type"] == "max"].copy().drop_duplicates("Type")
+        # Collapse the dataframe to a single row containing all new columns.
+        # For >2 chains, prefer the max-ipSAE interaction involving binder_chain rather than target-target pairs.
+        max_rows = ipsae_df[ipsae_df["Type"] == "max"].copy()
+        binder_rows = max_rows[(max_rows["Chn1"] == binder_chain) | (max_rows["Chn2"] == binder_chain)]
+        if not binder_rows.empty:
+            max_rows = binder_rows.sort_values("ipSAE", ascending=False, na_position="last")
+        ipsae_df = max_rows.drop_duplicates("Type")
     # if max_only:
     #     # This collapse the ipsae metrics to a single number per prediction
     #     #ipsae_max_df = ipsae_df[ipsae_df["Type"]=="max"].copy()
@@ -169,12 +173,12 @@ def load_pdb_ipsae(pdb,max_only=True):
     #     ipsae_df = ipsae_df[ipsae_df["Type"]=="max"].copy().drop_duplicates("max")
     return ipsae_df
 
-def load_ipsae_dir(dir):
+def load_ipsae_dir(dir, binder_chain="A"):
     """
     For each pdb in the given directory, combine the ipsae outputs
     """
     dir_pdbs = sorted(glob.glob(f"{dir}/**/*.pdb", recursive=True))
-    dfs = [load_pdb_ipsae(pdb, max_only=True) for pdb in dir_pdbs]
+    dfs = [load_pdb_ipsae(pdb, max_only=True, binder_chain=binder_chain) for pdb in dir_pdbs]
     dfs = [df for df in dfs if not df.empty]
     if not dfs:
         return pd.DataFrame()
@@ -251,18 +255,27 @@ def extract_boltz_pae_npz(pdb_path, pae_path, binder_chain="A", target_chain="B"
         pae_res[key] = pae_interaction
         inter_keys.append(key)
 
-    preferred = [
-        f"pae_interaction_{binder_chain}_{target_chain}",
-        f"pae_interaction_{target_chain}_{binder_chain}",
-        "pae_interaction_A_B",
-    ]
-    for key in preferred:
-        if key in pae_res:
-            pae_res["pae_interaction"] = pae_res[key]
-            break
+    other_chains = [cid for cid in chains if cid != binder_chain]
+    if len(other_chains) > 1 and binder_chain in chain_idx_map:
+        sb, eb = chain_idx_map[binder_chain]
+        binder_idx = np.arange(sb, eb + 1)
+        target_idx = np.concatenate([np.arange(chain_idx_map[cid][0], chain_idx_map[cid][1] + 1) for cid in other_chains])
+        pae_inter1 = np.mean(pae_file[np.ix_(binder_idx, target_idx)])
+        pae_inter2 = np.mean(pae_file[np.ix_(target_idx, binder_idx)])
+        pae_res["pae_interaction"] = (pae_inter1 + pae_inter2) / 2
     else:
-        if inter_keys:
-            pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
+        preferred = [
+            f"pae_interaction_{binder_chain}_{target_chain}",
+            f"pae_interaction_{target_chain}_{binder_chain}",
+            "pae_interaction_A_B",
+        ]
+        for key in preferred:
+            if key in pae_res:
+                pae_res["pae_interaction"] = pae_res[key]
+                break
+        else:
+            if inter_keys:
+                pae_res["pae_interaction"] = float(np.mean([pae_res[k] for k in inter_keys]))
 
     pae_res_serialized = {
         k: round(float(v), 4) for k, v in pae_res.items()

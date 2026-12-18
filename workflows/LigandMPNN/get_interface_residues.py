@@ -11,13 +11,17 @@ def get_interface_residues(pdb_file, binder_chain_id, target_chain_id, distance_
     structure = parser.get_structure("struct", pdb_file)
     model = structure[0]
 
+    target_chain_ids = [c.strip() for c in str(target_chain_id).split(",") if c.strip()]
     try:
         binder_chain = model[binder_chain_id]
-        target_chain = model[target_chain_id]
+        target_chains = [model[cid] for cid in target_chain_ids]
     except KeyError as e:
         raise ValueError(f"Chain ID not found: {e}")
 
-    target_atoms = Selection.unfold_entities(target_chain, 'A')
+    target_chain_set = set(target_chain_ids)
+    target_atoms = []
+    for t_chain in target_chains:
+        target_atoms.extend(Selection.unfold_entities(t_chain, 'A'))
     ns = NeighborSearch(target_atoms)
 
     interface_residues = set()
@@ -30,7 +34,7 @@ def get_interface_residues(pdb_file, binder_chain_id, target_chain_id, distance_
         all_binder_residues.add(res_id)
         for atom in residue:
             neighbors = ns.search(atom.coord, distance_cutoff, level='R')
-            if any(n.get_parent().id == target_chain_id for n in neighbors):
+            if any(n.get_parent().id in target_chain_set for n in neighbors):
                 interface_residues.add(res_id)
                 break
 

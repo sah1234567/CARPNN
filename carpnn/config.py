@@ -296,6 +296,24 @@ def load_official_default_filters(path: Path | str | None = None) -> tuple[dict[
     return data, digest, resolved
 
 
+def parse_target_chains(target_chain: str) -> list[str]:
+    """Parse single or comma-separated target chain IDs (e.g. 'B' or 'B,C') without duplicates."""
+    if not isinstance(target_chain, str):
+        raise ValueError(f"Invalid target_chain: {target_chain!r}")
+    parts = [part.strip() for part in target_chain.split(",") if part.strip()]
+    if not parts:
+        raise ValueError(f"Invalid target_chain: {target_chain!r}")
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for cid in parts:
+        if len(cid) > 2 or not cid.isalnum():
+            raise ValueError(f"Invalid target_chain: {target_chain!r}")
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
+
+
 @dataclass
 class JobParameters:
     """Task-level parameters opened in Phase 2 (Requirements #4 and #5)."""
@@ -305,6 +323,7 @@ class JobParameters:
     design_chain: str = "A"
     target_chain: str = "B"
     target_sequence: str | None = None
+    binder_sequence: str | None = None
     interface_designs: int = 5
     non_interface_designs: int = 5
     all_designs: int = 0
@@ -340,9 +359,9 @@ class JobParameters:
             raise ValueError("target_name must be a non-empty string")
         if not self.design_chain or len(self.design_chain) > 2 or not self.design_chain.isalnum():
             raise ValueError(f"Invalid design_chain: {self.design_chain!r}")
-        if not self.target_chain or len(self.target_chain) > 2 or not self.target_chain.isalnum():
-            raise ValueError(f"Invalid target_chain: {self.target_chain!r}")
-        if self.design_chain == self.target_chain:
+        target_chains = parse_target_chains(self.target_chain)
+        self.target_chain = ",".join(target_chains)
+        if self.design_chain in target_chains:
             raise ValueError("design_chain and target_chain must differ")
         if self.target_sequence is not None:
             if not isinstance(self.target_sequence, str):
@@ -354,6 +373,16 @@ class JobParameters:
             if invalid_chars:
                 raise ValueError(f"target_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
             self.target_sequence = cleaned_seq
+        if self.binder_sequence is not None:
+            if not isinstance(self.binder_sequence, str):
+                raise ValueError("binder_sequence must be a string or null")
+            cleaned_binder = re.sub(r"\s+", "", self.binder_sequence).upper()
+            if not cleaned_binder:
+                raise ValueError("binder_sequence must not be empty")
+            invalid_chars = sorted(set(cleaned_binder) - STANDARD_AMINO_ACIDS)
+            if invalid_chars:
+                raise ValueError(f"binder_sequence contains non-standard amino acid(s): {''.join(invalid_chars)}")
+            self.binder_sequence = cleaned_binder
         for field_name in ("interface_designs", "non_interface_designs", "all_designs"):
             val = getattr(self, field_name)
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:

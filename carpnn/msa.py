@@ -58,6 +58,26 @@ class BoltzCandidate:
     prediction_name: str
     binder_seq: str
     target_seq: str
+    target_chains: tuple[tuple[str, str], ...] = ()
+
+    def resolved_target_chains(self) -> tuple[tuple[str, str], ...]:
+        if self.target_chains:
+            return self.target_chains
+        return (("B", self.target_seq),)
+
+
+def _group_target_entities(target_chains: Sequence[tuple[str, str]]) -> list[tuple[list[str], str]]:
+    """Group target chains with identical sequences into shared Boltz protein entities."""
+    grouped: list[tuple[list[str], str]] = []
+    by_seq: dict[str, list[str]] = {}
+    for cid, seq in target_chains:
+        if seq in by_seq:
+            by_seq[seq].append(cid)
+        else:
+            ids = [cid]
+            by_seq[seq] = ids
+            grouped.append((ids, seq))
+    return grouped
 
 
 def _seq_sha256(seq: str) -> str:
@@ -68,35 +88,50 @@ def write_boltz_complex_yaml(
     yaml_path: Path,
     *,
     binder_seq: str,
-    target_seq: str,
+    target_seq: str = "",
     binder_msa: str | None = "empty",
     target_msa: str | None = None,
+    target_chains: Sequence[tuple[str, str]] | None = None,
+    target_msas: Mapping[str, str | None] | None = None,
 ) -> Path:
-    """Write a Boltz v1 YAML for a binder (chain A) + target (chain B) complex.
+    """Write a Boltz v1 YAML for a binder (chain A) + single- or multi-chain target complex.
 
     Note: Boltz 2.2.1 forbids mixing an explicit MSA file path with an omitted
     `msa` field in the same YAML, whereas `msa: empty` paired with an omitted
-    `msa` field succeeds and queries the external MSA server only for chain B.
+    `msa` field succeeds and queries the external MSA server only for target chain(s).
     """
-    if binder_msa not in (None, "empty") and target_msa is None:
-        raise ValueError("Cannot mix custom file MSA on binder with auto-generated MSA on target in Boltz 2.2.1")
-    if target_msa not in (None, "empty") and binder_msa is None:
-        raise ValueError("Cannot mix auto-generated MSA on binder with custom file MSA on target in Boltz 2.2.1")
+    resolved_targets = list(target_chains) if target_chains else [("B", target_seq)]
+    entities = _group_target_entities(resolved_targets)
+
+    entity_msas: list[str | None] = []
+    for _ids, seq in entities:
+        if target_msas is not None:
+            entity_msas.append(target_msas.get(seq))
+        else:
+            entity_msas.append(target_msa)
+
+    has_auto = binder_msa is None or any(m is None for m in entity_msas)
+    has_file = (binder_msa not in (None, "empty")) or any(m not in (None, "empty") for m in entity_msas)
+    if has_auto and has_file:
+        raise ValueError("Cannot mix custom file MSA with auto-generated MSA in Boltz 2.2.1")
 
     protein_a: dict[str, Any] = {"id": "A", "sequence": binder_seq}
     if binder_msa is not None:
         protein_a["msa"] = binder_msa
 
-    protein_b: dict[str, Any] = {"id": "B", "sequence": target_seq}
-    if target_msa is not None:
-        protein_b["msa"] = target_msa
+    sequences: list[dict[str, Any]] = [{"protein": protein_a}]
+    for (chain_ids, seq), ent_msa in zip(entities, entity_msas):
+        entry: dict[str, Any] = {
+            "id": chain_ids[0] if len(chain_ids) == 1 else list(chain_ids),
+            "sequence": seq,
+        }
+        if ent_msa is not None:
+            entry["msa"] = ent_msa
+        sequences.append({"protein": entry})
 
     payload = {
         "version": 1,
-        "sequences": [
-            {"protein": protein_a},
-            {"protein": protein_b},
-        ],
+        "sequences": sequences,
     }
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
     with open(yaml_path, "w", encoding="utf-8") as f:
@@ -137,8 +172,8 @@ def _verify_candidate_outputs(
     return missing
 
 
-def _find_generated_target_msa(online_out_dir: Path, prediction_name: str) -> Path | None:
-    candidates = sorted(online_out_dir.rglob(f"msa/{prediction_name}_1.csv"))
+def _find_generated_target_msa(online_out_dir: Path, prediction_name: str, entity_idx: int = 1) -> Path | None:
+    candidates = sorted(online_out_dir.rglob(f"msa/{prediction_name}_{entity_idx}.csv"))
     for p in candidates:
         if p.is_file() and p.stat().st_size > 0:
             return p
@@ -231,7 +266,7 @@ def _run_online_boltz_with_retry(
     deployment: DeploymentConfig,
     expected_candidates: Sequence[str],
     diffusion_samples: int,
-    require_target_msa_for: Sequence[tuple[str, str]],
+    require_target_msa_for: Sequence[tuple[str, str, int]],
     runner: CommandRunner,
     audit: dict[str, Any],
     max_attempts: int,
@@ -316,11 +351,11 @@ def _run_online_boltz_with_retry(
                     )
                 else:
                     verified_msas: dict[str, tuple[Path, int]] = {}
-                    for target_seq, lead_name in require_target_msa_for:
-                        msa_csv = _find_generated_target_msa(folded_dir, lead_name)
+                    for target_seq, lead_name, entity_idx in require_target_msa_for:
+                        msa_csv = _find_generated_target_msa(folded_dir, lead_name, entity_idx=entity_idx)
                         if msa_csv is None:
                             attempt_error = ExternalMSAError(
-                                f"External MSA server did not produce target MSA CSV for {lead_name}",
+                                f"External MSA server did not produce target MSA CSV for {lead_name} (entity {entity_idx})",
                                 provider_url=deployment.msa_server_url,
                                 stage="online_msa_verification",
                                 returncode=0,
@@ -330,7 +365,7 @@ def _run_online_boltz_with_retry(
                         row_count = _count_msa_rows(msa_csv)
                         if row_count <= 0:
                             attempt_error = ExternalMSAError(
-                                f"Generated target MSA CSV for {lead_name} is empty",
+                                f"Generated target MSA CSV for {lead_name} (entity {entity_idx}) is empty",
                                 provider_url=deployment.msa_server_url,
                                 stage="online_msa_verification",
                                 returncode=0,
@@ -429,35 +464,42 @@ def run_boltz_batch_with_external_msa(
     audit_path = work / "msa_egress_audit.json"
 
     try:
-        # Group by target sequence so we query the external MSA API at most once per unique target.
-        by_target: dict[str, list[BoltzCandidate]] = {}
+        # Group by target chain composition so we query the external MSA API at most once per unique target set.
+        by_target: dict[tuple[tuple[str, str], ...], list[BoltzCandidate]] = {}
         for cand in candidates:
-            by_target.setdefault(cand.target_seq, []).append(cand)
+            by_target.setdefault(cand.resolved_target_chains(), []).append(cand)
 
         if policy == "target_only":
             audit["local_only_sequences_count"] = len(candidates)
-            required_leads: list[tuple[str, str]] = []
-            for target_seq, group in by_target.items():
+            required_leads: list[tuple[str, str, int]] = []
+            seen_target_seqs: set[str] = set()
+            for target_chains, group in by_target.items():
                 lead = group[0]
-                t_hash = _seq_sha256(target_seq)
-                audit["external_sequences_sent"].append(
-                    {
-                        "chain_role": "target",
-                        "candidate_used_for_query": lead.prediction_name,
-                        "length": len(target_seq),
-                        "sha256": t_hash,
-                    }
-                )
+                entities = _group_target_entities(target_chains)
+                for entity_idx, (chain_ids, t_seq) in enumerate(entities, start=1):
+                    t_hash = _seq_sha256(t_seq)
+                    audit["external_sequences_sent"].append(
+                        {
+                            "chain_role": "target",
+                            "target_chains": list(chain_ids),
+                            "candidate_used_for_query": lead.prediction_name,
+                            "length": len(t_seq),
+                            "sha256": t_hash,
+                        }
+                    )
+                    if t_seq not in seen_target_seqs:
+                        seen_target_seqs.add(t_seq)
+                        required_leads.append((t_seq, lead.prediction_name, entity_idx))
                 lead_yaml = online_in_dir / f"{lead.prediction_name}.yaml"
                 write_boltz_complex_yaml(
                     lead_yaml,
                     binder_seq=lead.binder_seq,
                     target_seq=lead.target_seq,
+                    target_chains=target_chains,
                     binder_msa="empty",
                     target_msa=None,
                 )
                 audit["online_candidates"].append(lead.prediction_name)
-                required_leads.append((target_seq, lead.prediction_name))
 
             if on_stage:
                 on_stage("boltz_external_msa_fetch")
@@ -496,22 +538,23 @@ def run_boltz_batch_with_external_msa(
             )
 
             # Prepare local-reuse YAMLs for remaining candidates using verified target MSA CSVs.
-            for target_seq, group in by_target.items():
-                t_hash = _seq_sha256(target_seq)
-                msa_csv, row_count = verified_msas[target_seq]
+            for t_seq, (msa_csv, row_count) in verified_msas.items():
+                t_hash = _seq_sha256(t_seq)
                 audit["cached_target_msa_files"][t_hash] = {
                     "path": str(msa_csv),
                     "row_count": row_count,
                 }
-
+            msa_path_by_seq = {t_seq: str(msa_csv) for t_seq, (msa_csv, _rc) in verified_msas.items()}
+            for target_chains, group in by_target.items():
                 for rest in group[1:]:
                     reuse_yaml = reuse_in_dir / f"{rest.prediction_name}.yaml"
                     write_boltz_complex_yaml(
                         reuse_yaml,
                         binder_seq=rest.binder_seq,
                         target_seq=rest.target_seq,
+                        target_chains=target_chains,
                         binder_msa="empty",
-                        target_msa=str(msa_csv),
+                        target_msas=msa_path_by_seq,
                     )
                     audit["reuse_candidates"].append(rest.prediction_name)
 
@@ -577,6 +620,7 @@ def run_boltz_batch_with_external_msa(
                     online_in_dir / f"{cand.prediction_name}.yaml",
                     binder_seq=cand.binder_seq,
                     target_seq=cand.target_seq,
+                    target_chains=cand.resolved_target_chains(),
                     binder_msa=None,
                     target_msa=None,
                 )

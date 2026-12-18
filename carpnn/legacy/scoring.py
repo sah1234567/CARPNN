@@ -77,6 +77,8 @@ def run_ipsae_batch(
 def run_pae(
     pred_dir: Path | str,
     *,
+    binder_chain: str = "A",
+    target_chain: str = "B",
     config: LegacyRuntimeConfig | None = None,
     runner: CommandRunner = default_command_runner,
 ) -> list[CommandResult]:
@@ -86,7 +88,16 @@ def run_pae(
     pred_root = Path(pred_dir)
     results: list[CommandResult] = []
     for sub_dir in sorted(p for p in pred_root.iterdir() if p.is_dir()):
-        cmd = [cfg.carpnn_python, str(script), "-dir", str(sub_dir)]
+        cmd = [
+            cfg.carpnn_python,
+            str(script),
+            "-dir",
+            str(sub_dir),
+            "--binder_chain",
+            binder_chain,
+            "--target_chain",
+            target_chain,
+        ]
         results.append(runner(cmd, None, cfg.child_env()))
     return results
 
@@ -94,13 +105,23 @@ def run_pae(
 def run_pae_batch(
     parent_dir: Path | str,
     *,
+    binder_chain: str = "A",
+    target_chain: str = "B",
     config: LegacyRuntimeConfig | None = None,
     runner: CommandRunner = default_command_runner,
 ) -> list[CommandResult]:
     """Equivalent to workflows/Boltz/07b_run_pae_array.sh."""
     all_results: list[CommandResult] = []
     for pred_dir in find_predictions_dirs(parent_dir):
-        all_results.extend(run_pae(pred_dir, config=config, runner=runner))
+        all_results.extend(
+            run_pae(
+                pred_dir,
+                binder_chain=binder_chain,
+                target_chain=target_chain,
+                config=config,
+                runner=runner,
+            )
+        )
     return all_results
 
 

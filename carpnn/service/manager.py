@@ -207,9 +207,9 @@ class JobManager:
             if raw_params.get(key) is not None and not isinstance(raw_params[key], str):
                 raise ServiceError(422, "INVALID_PARAMETERS", f"{key} must be a string.")
 
-        # Resolve & validate design_chain / target_chain upfront when target_sequence is supplied
+        # Resolve & validate design_chain / target_chain upfront when binder_sequence or target_sequence is supplied
         chain_resolution: dict[str, Any] | None = None
-        if raw_params.get("target_sequence") is not None:
+        if raw_params.get("binder_sequence") is not None or raw_params.get("target_sequence") is not None:
             explicit_design = raw_params.get("design_chain")
             explicit_target = raw_params.get("target_chain")
             pdb_source: Path | io.StringIO = (
@@ -222,7 +222,8 @@ class JobManager:
                     pdb_source,
                     design_chain=explicit_design,
                     target_chain=explicit_target,
-                    target_sequence=raw_params["target_sequence"],
+                    target_sequence=raw_params.get("target_sequence"),
+                    binder_sequence=raw_params.get("binder_sequence"),
                 )
             except (TypeError, ValueError) as exc:
                 raise ServiceError(422, "INVALID_CHAIN_RESOLUTION", str(exc)) from exc

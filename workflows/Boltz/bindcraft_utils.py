@@ -173,9 +173,13 @@ def hotspot_residues(trajectory_pdb, binder_chain="B", atom_distance_cutoff=4.0)
     binder_atoms = Selection.unfold_entities(structure[0][binder_chain], 'A')
     binder_coords = np.array([atom.coord for atom in binder_atoms])
 
-    # Get atoms and coords for the target chain
-    target_chain = "A" if binder_chain == "B" else "B"
-    target_atoms = Selection.unfold_entities(structure[0][target_chain], 'A')
+    # Get atoms and coords for all target chains (every chain other than binder_chain)
+    target_atoms = []
+    for chain in structure[0]:
+        if chain.id != binder_chain:
+            target_atoms.extend(Selection.unfold_entities(chain, 'A'))
+    if not target_atoms:
+        return {}
     target_coords = np.array([atom.coord for atom in target_atoms])
 
     # Build KD trees for both chains

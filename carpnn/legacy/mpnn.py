@@ -182,9 +182,9 @@ def parse_ligandmpnn_fasta(fasta_path: Path | str, mpnn_type: str = "all") -> pd
                         current_record["name"] = field.strip()
             else:
                 if ":" in line:
-                    binder_seq, target_seq = line.split(":")
-                    current_record["binder_seq"] = binder_seq
-                    current_record["target_seq"] = target_seq
+                    parts = line.split(":")
+                    current_record["binder_seq"] = parts[0]
+                    current_record["target_seq"] = ":".join(parts[1:])
                 else:
                     current_record["sequence"] = line
         if current_record:
